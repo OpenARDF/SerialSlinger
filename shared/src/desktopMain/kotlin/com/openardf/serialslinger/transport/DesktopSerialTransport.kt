@@ -22,6 +22,9 @@ class DesktopSerialTransport(
     private val stopBits: DesktopSerialStopBits = DesktopSerialStopBits.ONE,
 ) : DeviceTransport {
     private var serialPort: SerialPort? = null
+    override val isSignalSlingerApplicationUsb: Boolean
+        get() = baudRate == 9_600 && (serialPort?.vendorID ?: -1) > 0
+
     private val lineBuffer = DesktopSerialLineBuffer()
     private var lastWriteAtMs: Long? = null
 

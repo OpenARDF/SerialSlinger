@@ -3,6 +3,7 @@ package com.openardf.serialslinger.transport
 class FakeDeviceTransport(
     private val scriptedResponses: Map<String, List<String>> = emptyMap(),
     scriptedResponseSequences: Map<String, List<List<String>>> = emptyMap(),
+    override val isSignalSlingerApplicationUsb: Boolean = false,
 ) : DeviceTransport {
     var isConnected: Boolean = false
         private set
