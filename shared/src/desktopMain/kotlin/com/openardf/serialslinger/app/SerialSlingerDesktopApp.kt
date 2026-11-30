@@ -65,12 +65,12 @@ import com.openardf.serialslinger.protocol.SignalSlingerReleaseCache
 import com.openardf.serialslinger.protocol.SignalSlingerReleaseInfo
 import com.openardf.serialslinger.protocol.SignalSlingerReleaseSelection
 import com.openardf.serialslinger.protocol.SignalSlingerReleaseSelectionSource
-import com.openardf.serialslinger.session.DeviceLoadResult
-import com.openardf.serialslinger.session.DeviceLoadInterventionResult
+import com.openardf.serialslinger.session.DeviceIdentityCheckException
 import com.openardf.serialslinger.session.DeviceIdentityCheckPurpose
 import com.openardf.serialslinger.session.DeviceIdentityDecision
 import com.openardf.serialslinger.session.DeviceIdentityObservation
-import com.openardf.serialslinger.session.DeviceIdentityProbeResult
+import com.openardf.serialslinger.session.DeviceLoadInterventionResult
+import com.openardf.serialslinger.session.DeviceLoadResult
 import com.openardf.serialslinger.session.DeviceSessionController
 import com.openardf.serialslinger.session.DeviceSessionState
 import com.openardf.serialslinger.session.DeviceSessionWorkflow
@@ -80,8 +80,8 @@ import com.openardf.serialslinger.session.SerialTraceDirection
 import com.openardf.serialslinger.session.SerialTraceEntry
 import com.openardf.serialslinger.session.SettingVerification
 import com.openardf.serialslinger.session.decisionFor
-import com.openardf.serialslinger.session.deviceIdentityLabel
 import com.openardf.serialslinger.session.deviceIdentityObservation
+import com.openardf.serialslinger.session.reloadReason
 import com.openardf.serialslinger.transport.DesktopFirmwareUpdateTransport
 import com.openardf.serialslinger.transport.DesktopSerialPortInfo
 import com.openardf.serialslinger.transport.DesktopSerialStopBits
@@ -301,21 +301,6 @@ private data class DesktopControlSnapshot(
 private data class DesktopControlCommandResult(
     val accepted: Boolean,
     val message: String,
-)
-
-private class ConnectedDeviceIdentityChangedException(
-    val portPath: String,
-    val expectedIdentity: DeviceIdentityObservation,
-    val observedIdentity: DeviceIdentityObservation,
-) : IllegalStateException("A different SignalSlinger was detected on $portPath.")
-
-private class ConnectedDeviceIdentityUnavailableException(
-    val portPath: String,
-    val expectedIdentity: DeviceIdentityObservation,
-    val probeResult: DeviceIdentityProbeResult,
-) : IllegalStateException(
-    "SerialSlinger could not verify that the SignalSlinger on $portPath is still " +
-        "${expectedIdentity.deviceIdentityLabel()}. The requested operation was not performed.",
 )
 
 private class DesktopControlServer private constructor(
@@ -3214,13 +3199,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         }
 
         connectedDeviceIdentityReloadInProgress = true
-        val previousLabel = expectedIdentity.deviceIdentityLabel()
-        val nextLabel = observedIdentity.deviceIdentityLabel()
+        val reason = observedIdentity.reloadReason(expectedIdentity, portPath)
         appendLog(
             "Device Change",
             listOf(
                 DesktopLogEntry(
-                    "Different SignalSlinger detected on $portPath: $previousLabel was replaced by $nextLabel.",
+                    reason,
                     DesktopLogCategory.DEVICE,
                 ),
                 DesktopLogEntry(
@@ -3229,24 +3213,24 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 ),
             ),
         )
-        showConnectionIndicator(ConnectionIndicatorState.SEARCHING, "Different SignalSlinger detected; reloading settings...")
+        showConnectionIndicator(ConnectionIndicatorState.SEARCHING, "Reloading the identified SignalSlinger...")
         runInBackground(
-            status = "Different SignalSlinger detected. Reloading settings...",
+            status = "Reloading SignalSlinger settings...",
             verifyConnectedIdentity = false,
         ) {
             try {
-                val connection = loadPort(portPath, resetConnectedState = true).copy(
+                val connection = loadPort(portPath, resetConnectedState = true, reloadForReview = true).copy(
                     loadLogTitle = "Device Change Reload",
                     loadLogLeadEntries = listOf(
                         DesktopLogEntry(
-                            "Reloaded after the connected device identity changed from $previousLabel to $nextLabel.",
+                            "Reloaded settings from the attached transmitter.",
                             DesktopLogCategory.DEVICE,
                         ),
                     ),
                 )
                 SwingUtilities.invokeLater {
                     applyLoadedConnection(connection)
-                    setStatus("Different SignalSlinger detected and loaded from $portPath.")
+                    setStatus("Reloaded settings from $portPath. Review them before applying your edit.")
                 }
             } finally {
                 SwingUtilities.invokeLater {
@@ -4676,6 +4660,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         updatesTimedEventTemplate: Boolean,
         forceWriteKeys: Set<SettingKey> = emptySet(),
         showBusyDialog: Boolean = true,
+        sourceSnapshot: DeviceSnapshot? = loadedSnapshot,
         buildEditable: (DeviceSettings) -> EditableDeviceSettings,
     ) {
         if (updatingForm || backgroundWorkInProgress) {
@@ -4684,7 +4669,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
 
         val transport = currentTransport ?: return
         val state = currentState ?: return
-        val snapshot = loadedSnapshot ?: return
+        val snapshot = sourceSnapshot ?: return
         val baseSettings = snapshot.settings
         val submitState = state.copy(snapshot = snapshot)
 
@@ -4716,7 +4701,15 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             ConnectionIndicatorState.SEARCHING,
             "Applying $description on ${currentConnectedPortPath.orEmpty()} and waiting for confirmation...",
         )
-        runInBackground("Applying $description...", showBusyDialog = showBusyDialog) {
+        runInBackground(
+            "Applying $description...",
+            showBusyDialog = showBusyDialog,
+            operationSnapshot = snapshot,
+            operationTransport = transport,
+            eventChange = writePlan.changes.any {
+                it.fieldKey in setOf(SettingKey.EVENT_TYPE, SettingKey.START_TIME, SettingKey.FINISH_TIME, SettingKey.DAYS_TO_RUN)
+            },
+        ) {
             val result = DeviceSessionController.submitEdits(
                 submitState,
                 editable,
@@ -5140,7 +5133,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             ConnectionIndicatorState.SEARCHING,
             "Applying championships settings on ${currentConnectedPortPath.orEmpty()} and waiting for confirmation...",
         )
-        runInBackground("Applying championships settings...") {
+        runInBackground("Applying championships settings...", operationSnapshot = state.snapshot, operationTransport = transport) {
             setBusyProgress(0, 100, "Sending championships settings")
             val sentAtMs = System.currentTimeMillis()
             transport.sendCommands(plan.commands)
@@ -5204,7 +5197,10 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         if (isScheduleInteractionSuppressed()) {
             return
         }
-        val connectedTimedSettings = currentConnectedTimedSettings()
+        val snapshot = loadedSnapshot ?: return
+        val transport = currentTransport ?: return
+        val state = currentState ?: return
+        val connectedTimedSettings = snapshot.settings
         val selectedStartTimeCompact = selectedDateTimeCompactForComparison(
             startTimeSpinner,
             connectedTimedSettings.startTimeCompact,
@@ -5228,7 +5224,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             },
         ) { choice ->
             if (choice.disablesEvent) {
-                disableEventViaStartTimeCommand()
+                disableEventViaStartTimeCommand(transport, state)
                 return@chooseStartTimeFinishAdjustmentDuration
             }
             val chosenDuration = choice.duration ?: return@chooseStartTimeFinishAdjustmentDuration
@@ -5251,6 +5247,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 applyImmediateEdit(
                     "Start Time",
                     updatesTimedEventTemplate = true,
+                    sourceSnapshot = snapshot,
                     forceWriteKeys = editRequest.forceWriteKeys,
                 ) { base ->
                     editRequest.applyTo(EditableDeviceSettings.fromDeviceSettings(base))
@@ -5263,7 +5260,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         if (isScheduleInteractionSuppressed()) {
             return
         }
-        val connectedTimedSettings = currentConnectedTimedSettings()
+        val snapshot = loadedSnapshot ?: return
+        val connectedTimedSettings = snapshot.settings
         val selectedFinishTimeCompact = selectedDateTimeCompactForComparison(
             finishTimeSpinner,
             connectedTimedSettings.finishTimeCompact,
@@ -5298,6 +5296,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             applyImmediateEdit(
                 "Finish Time",
                 updatesTimedEventTemplate = true,
+                sourceSnapshot = snapshot,
                 forceWriteKeys = editRequest.forceWriteKeys,
             ) { base ->
                 editRequest.applyTo(EditableDeviceSettings.fromDeviceSettings(base))
@@ -5417,6 +5416,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             clearRelativeScheduleDisplayOverrides()
             applyImmediateEdit(
                 "Duration",
+                sourceSnapshot = snapshot,
                 updatesTimedEventTemplate = true,
                 forceWriteKeys = editRequest.forceWriteKeys,
             ) { base ->
@@ -5514,7 +5514,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     }
 
     private fun applyDaysToRunChange() {
-        val connectedTimedSettings = currentConnectedTimedSettings()
+        val snapshot = loadedSnapshot ?: return
+        val connectedTimedSettings = snapshot.settings
         val selectedDaysToRun = (daysField.value as? Number)?.toInt() ?: connectedTimedSettings.daysToRun
         val currentDuration = DesktopInputSupport.validEventDuration(
             connectedTimedSettings.startTimeCompact,
@@ -5546,7 +5547,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                             duration = resolution.resultingDuration ?: return@chooseMultiDayDurationGuardHandling,
                         ),
                     )
-                    applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true) { base ->
+                    applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true, sourceSnapshot = snapshot) { base ->
                         EditableDeviceSettings.fromDeviceSettings(base).copy(
                             daysToRun = SettingsField("daysToRun", "Days To Run", base.daysToRun, editRequest.daysToRun),
                             startTimeCompact = SettingsField(
@@ -5569,7 +5570,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                         currentSettings = connectedTimedSettings,
                         requestedDaysToRun = resolution.resultingDaysToRun,
                     )
-                    applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true) { base ->
+                    applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true, sourceSnapshot = snapshot) { base ->
                         EditableDeviceSettings.fromDeviceSettings(base).copy(
                             daysToRun = SettingsField("daysToRun", "Days To Run", base.daysToRun, editRequest.daysToRun),
                         )
@@ -5580,7 +5581,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                         currentSettings = connectedTimedSettings,
                         requestedDaysToRun = resolution.resultingDaysToRun,
                     )
-                    applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true) { base ->
+                    applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true, sourceSnapshot = snapshot) { base ->
                         EditableDeviceSettings.fromDeviceSettings(base).copy(
                             daysToRun = SettingsField("daysToRun", "Days To Run", base.daysToRun, editRequest.daysToRun),
                         )
@@ -5761,6 +5762,14 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         if (isScheduleInteractionSuppressed()) {
             return
         }
+        val transport = currentTransport ?: run {
+            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
+            return
+        }
+        val state = currentState ?: run {
+            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
+            return
+        }
         val snapshot = loadedSnapshot ?: run {
             JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
             return
@@ -5836,32 +5845,18 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             JOptionPane.PLAIN_MESSAGE,
         )
         if (result == JOptionPane.OK_OPTION) {
-            applyRelativeScheduleTimeChange(field, currentSelection())
+            applyRelativeScheduleTimeChange(field, currentSelection(), transport, state, snapshot)
         }
     }
 
     private fun applyRelativeScheduleTimeChange(
         field: ScheduleTimeField,
         selection: DesktopInputSupport.RelativeTimeSelection,
+        transport: DesktopSerialTransport,
+        state: DeviceSessionState,
+        snapshot: DeviceSnapshot,
     ) {
         if (updatingForm || backgroundWorkInProgress || isScheduleInteractionSuppressed()) {
-            return
-        }
-
-        val transport = currentTransport ?: run {
-            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
-            return
-        }
-        val state = currentState ?: run {
-            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
-            return
-        }
-        val snapshot = loadedSnapshot ?: run {
-            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
-            return
-        }
-        if (!snapshot.capabilities.supportsScheduling) {
-            JOptionPane.showMessageDialog(this, "Scheduling is not supported by the loaded snapshot.")
             return
         }
 
@@ -5936,7 +5931,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 ConnectionIndicatorState.SEARCHING,
                 "Applying $description on ${currentConnectedPortPath.orEmpty()} and waiting for confirmation...",
             )
-            runInBackground("Applying $description...") {
+            runInBackground(
+                "Applying $description...",
+                operationSnapshot = state.snapshot,
+                operationTransport = transport,
+                eventChange = true,
+            ) {
                 setBusyProgress(0, 100, "Sending relative schedule command")
                 val sentAtMs = System.currentTimeMillis()
                 transport.sendCommands(commands)
@@ -6306,21 +6306,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     }
 
     private fun disableEventViaStartTimeCommand(
-        transport: DesktopSerialTransport? = currentTransport,
-        state: DeviceSessionState? = currentState,
+        transport: DesktopSerialTransport,
+        state: DeviceSessionState,
     ) {
         if (updatingForm || backgroundWorkInProgress) {
             return
         }
-        val activeTransport = transport ?: run {
-            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
-            return
-        }
-        val activeState = state ?: run {
-            JOptionPane.showMessageDialog(this, connectedDeviceRequiredMessage())
-            return
-        }
-
         val description = "Disable Event"
         val commands = ScheduleSubmitSupport.disableEventCommands()
         setCloneSessionTemplateLocked(false)
@@ -6328,32 +6319,37 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             ConnectionIndicatorState.SEARCHING,
             "Applying $description on ${currentConnectedPortPath.orEmpty()} and waiting for confirmation...",
         )
-        runInBackground("Applying $description...") {
+        runInBackground(
+            "Applying $description...",
+            operationSnapshot = state.snapshot,
+            operationTransport = transport,
+            eventChange = true,
+        ) {
             setBusyProgress(0, 100, "Sending schedule command")
             val sentAtMs = System.currentTimeMillis()
-            activeTransport.sendCommands(commands)
-            val responseLines = activeTransport.readAvailableLines()
+            transport.sendCommands(commands)
+            val responseLines = transport.readAvailableLines()
             val receivedAtMs = System.currentTimeMillis()
             extractDeviceError(responseLines)?.let { error ->
                 throw IllegalStateException(error)
             }
 
             val updatedState = if (responseLines.isNotEmpty()) {
-                DeviceSessionWorkflow.ingestReportLines(activeState, responseLines)
+                DeviceSessionWorkflow.ingestReportLines(state, responseLines)
             } else {
-                activeState
+                state
             }
 
             val refreshed = DeviceSessionController.refreshFromDevice(
                 updatedState,
-                activeTransport,
+                transport,
                 startEditing = true,
                 progress = { completed, total ->
                     setBusyProgressRange(20, 95, completed, total, commandProgressLabel(completed, total))
                 },
             )
             setBusyProgress(97, 100, "Checking device time")
-            val refreshClockSample = postLoadClockSample(activeTransport, refreshed.state.snapshot)
+            val refreshClockSample = postLoadClockSample(transport, refreshed.state.snapshot)
             setBusyProgress(100, 100, "Done")
             val refreshedWithClock = mergeLoadResults(refreshed, refreshClockSample?.first)
             currentState = refreshedWithClock.state
@@ -6441,7 +6437,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             ConnectionIndicatorState.SEARCHING,
             "Applying $description on ${currentConnectedPortPath.orEmpty()} and waiting for confirmation...",
         )
-        runInBackground("Applying $description...") {
+        runInBackground(
+            "Applying $description...",
+            operationSnapshot = state.snapshot,
+            operationTransport = transport,
+            eventChange = true,
+        ) {
             setBusyProgress(0, 100, "Sending relative schedule command")
             val sentAtMs = System.currentTimeMillis()
             transport.sendCommands(commands)
@@ -10783,6 +10784,9 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         busyDialogTitle: String = "Please Wait",
         busyDialogPrimaryMessage: String? = null,
         verifyConnectedIdentity: Boolean = true,
+        operationSnapshot: DeviceSnapshot? = loadedSnapshot,
+        operationTransport: DesktopSerialTransport? = currentTransport,
+        eventChange: Boolean = false,
         exitProtectionOperation: String? = null,
         onFailure: ((Exception) -> Unit)? = null,
         task: () -> Unit,
@@ -10801,14 +10805,24 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         if (showBusyDialog) {
             scheduleBusyDialog(status)
         }
+        // Bind the check to the edit's snapshot before queued monitoring or reload work can run.
+        val portPath = currentConnectedPortPath
+        val expected = operationSnapshot?.info?.takeIf {
+            verifyConnectedIdentity && it.productName.equals("SignalSlinger", ignoreCase = true)
+        }?.deviceIdentityObservation()
         Thread {
             var failure: Exception? = null
             try {
                 waitForDeviceDataSampleToFinish()
-                if (verifyConnectedIdentity) {
-                    verifyConnectedDeviceIdentity()
+                if (expected != null) {
+                    check(operationTransport != null && operationTransport === currentTransport && portPath != null &&
+                        currentState?.connectionState == ConnectionState.CONNECTED) {
+                        "The connection changed. Select Find Device and review the settings before trying again."
+                    }
+                    DeviceSessionController.withVerifiedDevice(operationTransport, expected, portPath, eventChange, task)
+                } else {
+                    task()
                 }
-                task()
             } catch (exception: Exception) {
                 failure = exception
             } finally {
@@ -10827,13 +10841,14 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                         return@invokeLater
                     }
                     onFailure?.invoke(exception)
-                    if (exception is ConnectedDeviceIdentityChangedException) {
+                    if (exception is DeviceIdentityCheckException && exception.decision == DeviceIdentityDecision.RELOAD_AND_CANCEL) {
+                        appendLog("Device Identity Check", identityProbeFailureLogEntries(exception))
                         backgroundWorkInProgress = false
                         updateAdvancedDeviceDataRefreshTimer()
                         handleConnectedDeviceIdentityChanged(
-                            portPath = exception.portPath,
-                            expectedIdentity = exception.expectedIdentity,
-                            observedIdentity = exception.observedIdentity,
+                            portPath = exception.port,
+                            expectedIdentity = exception.expected,
+                            observedIdentity = exception.result.observation,
                         )
                         return@invokeLater
                     }
@@ -10845,7 +10860,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                             )
                         } else {
                             val message = exception.message ?: exception.toString()
-                            val identityFailure = exception as? ConnectedDeviceIdentityUnavailableException
+                            val identityFailure = exception as? DeviceIdentityCheckException
                             appendLog(
                                 if (identityFailure != null) "Device Identity Check" else "Error",
                                 identityFailure?.let(::identityProbeFailureLogEntries)
@@ -10880,60 +10895,9 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         }
     }
 
-    private fun verifyConnectedDeviceIdentity() {
-        val snapshot = loadedSnapshot ?: return
-        if (!snapshot.info.productName.equals(DeviceMode.SIGNALSLINGER.productName, ignoreCase = true)) {
-            return
-        }
-        val expectedIdentity = snapshot.info.deviceIdentityObservation()
-        val transport = currentTransport ?: return
-        val portPath = currentConnectedPortPath ?: return
-        if (currentState?.connectionState != ConnectionState.CONNECTED) {
-            return
-        }
-
-        val result = DeviceSessionController.probeDeviceIdentity(transport)
-        when (
-            result
-                .comparisonWith(expectedIdentity)
-                .decisionFor(DeviceIdentityCheckPurpose.BEFORE_OPERATION)
-        ) {
-            DeviceIdentityDecision.CONTINUE -> return
-            DeviceIdentityDecision.RELOAD_AND_CANCEL ->
-                throw ConnectedDeviceIdentityChangedException(
-                    portPath = portPath,
-                    expectedIdentity = expectedIdentity,
-                    observedIdentity = result.observation,
-                )
-            DeviceIdentityDecision.CANCEL -> Unit
-        }
-        throw ConnectedDeviceIdentityUnavailableException(
-            portPath = portPath,
-            expectedIdentity = expectedIdentity,
-            probeResult = result,
-        )
-    }
-
-    private fun identityProbeFailureLogEntries(
-        failure: ConnectedDeviceIdentityUnavailableException,
-    ): List<DesktopLogEntry> =
-        buildList {
-            add(
-                DesktopLogEntry(
-                    failure.message ?: failure.toString(),
-                    DesktopLogCategory.APP,
-                ),
-            )
-            add(
-                DesktopLogEntry(
-                    "No recognizable device identity report was received after " +
-                        "${failure.probeResult.attemptCount} attempts; " +
-                        "${failure.probeResult.linesReceived.size} response lines were captured.",
-                    DesktopLogCategory.APP,
-                ),
-            )
-            addAll(traceEntriesToLogEntries(failure.probeResult.traceEntries, suffix = "(identity check)"))
-        }
+    private fun identityProbeFailureLogEntries(failure: DeviceIdentityCheckException): List<DesktopLogEntry> =
+        listOf(DesktopLogEntry(failure.message.orEmpty(), DesktopLogCategory.APP)) +
+            traceEntriesToLogEntries(failure.result.traceEntries, suffix = "(identity check)")
 
     private fun setBusy(isBusy: Boolean) {
         autoDetectButton.isEnabled = !isBusy
@@ -12545,6 +12509,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     private fun loadPort(
         portPath: String,
         resetConnectedState: Boolean = false,
+        reloadForReview: Boolean = false,
     ): LoadedConnection {
         if (
             currentConnectedPortPath == portPath &&
@@ -12560,6 +12525,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 }
             val initialRefresh = DeviceSessionController.refreshFromDevice(
                 state = refreshState,
+                setDefaultEventIfMissing = !reloadForReview,
                 transport = requireNotNull(currentTransport),
                 startEditing = true,
                 progress = { completed, total ->
@@ -12588,6 +12554,9 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             )
         }
 
+        check(!reloadForReview) {
+            "The connection changed during reload. Connect the transmitter and select Find Device."
+        }
         val previousTransport = currentTransport
         val previousState = currentState
         var transport = desktopLoadTransportFor(portPath)
@@ -13761,7 +13730,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         }
 
         setCloneSessionTemplateLocked(false)
-        runInBackground("Disabling event...") {
+        runInBackground("Disabling event...", eventChange = true) {
             val goCommands = listOf("GO 0")
             val currentTotalCommands = 1 + 3 + if (snapshot.capabilities.supportsScheduling) 1 else 0
             var commandsCompleted = 0

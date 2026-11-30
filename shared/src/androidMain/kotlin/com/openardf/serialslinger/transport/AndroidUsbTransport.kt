@@ -48,6 +48,8 @@ class AndroidUsbTransport(
     private val lineBuffer = AndroidSerialLineBuffer()
     private var lastWriteAtMs: Long? = null
 
+    override val isSignalSlingerApplicationUsb: Boolean get() = baudRate == 9_600
+
     override fun connect() {
         if (serialPort != null) {
             return

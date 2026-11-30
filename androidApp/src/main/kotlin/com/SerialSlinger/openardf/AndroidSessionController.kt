@@ -42,23 +42,23 @@ import com.openardf.serialslinger.model.ThermalShutdownSupport
 import com.openardf.serialslinger.model.TimedEventDefaultFrequencies
 import com.openardf.serialslinger.model.hasWallClockTimeSet
 import com.openardf.serialslinger.model.isValidDtmfPassword
-import com.openardf.serialslinger.session.RunningEventReadSupport
-import com.openardf.serialslinger.session.DeviceLoadInterventionResult
-import com.openardf.serialslinger.session.DeviceLoadResult
+import com.openardf.serialslinger.session.DeviceIdentityCheckException
 import com.openardf.serialslinger.session.DeviceIdentityCheckPurpose
 import com.openardf.serialslinger.session.DeviceIdentityDecision
 import com.openardf.serialslinger.session.DeviceIdentityObservation
-import com.openardf.serialslinger.session.DeviceIdentityProbeResult
+import com.openardf.serialslinger.session.DeviceLoadInterventionResult
+import com.openardf.serialslinger.session.DeviceLoadResult
 import com.openardf.serialslinger.session.DeviceSessionController
 import com.openardf.serialslinger.session.DeviceSessionState
-import com.openardf.serialslinger.session.DeviceSubmitResult
 import com.openardf.serialslinger.session.DeviceSessionWorkflow
+import com.openardf.serialslinger.session.DeviceSubmitResult
 import com.openardf.serialslinger.session.FirmwareCloneSession
+import com.openardf.serialslinger.session.RunningEventReadSupport
 import com.openardf.serialslinger.session.SerialTraceDirection
 import com.openardf.serialslinger.session.SerialTraceEntry
 import com.openardf.serialslinger.session.decisionFor
-import com.openardf.serialslinger.session.deviceIdentityLabel
 import com.openardf.serialslinger.session.deviceIdentityObservation
+import com.openardf.serialslinger.session.reloadReason
 import com.openardf.serialslinger.protocol.SignalSlingerProtocolCodec
 import com.openardf.serialslinger.protocol.ArduconAlreadyCurrentException
 import com.openardf.serialslinger.protocol.ArduconFirmwareUpdate
@@ -134,24 +134,6 @@ data class AndroidFirmwareUpdateProgress(
 )
 
 private class SignalSlingerUpdateCancelledException(message: String, cause: Throwable? = null) : Exception(message, cause)
-
-private class ConnectedSignalSlingerIdentityChangedException(
-    val expectedIdentity: DeviceIdentityObservation,
-    val observedIdentity: DeviceIdentityObservation,
-    val target: AndroidConnectionTarget,
-) : IllegalStateException(
-    "A different SignalSlinger was detected on ${target.label}. " +
-        "The requested operation was cancelled while SerialSlinger reloads the attached device.",
-)
-
-private class ConnectedSignalSlingerIdentityUnavailableException(
-    val expectedIdentity: DeviceIdentityObservation,
-    val target: AndroidConnectionTarget,
-    val probeResult: DeviceIdentityProbeResult,
-) : IllegalStateException(
-    "SerialSlinger could not verify that the SignalSlinger on ${target.label} is still " +
-        "${expectedIdentity.deviceIdentityLabel()}. The requested operation was not performed.",
-)
 
 private data class LoadedSignalSlingerIdentity(
     val target: AndroidConnectionTarget,
@@ -554,7 +536,7 @@ object AndroidSessionController {
             } ?: return
 
         thread(name = "serialslinger-android-device-identity-probe", isDaemon = true) {
-            var identityChange: ConnectedSignalSlingerIdentityChangedException? = null
+            var observedIdentity: DeviceIdentityObservation? = null
             try {
                 val resolvedTransport =
                     resolveTransport(
@@ -582,12 +564,7 @@ object AndroidSessionController {
                                 .decisionFor(DeviceIdentityCheckPurpose.PASSIVE)
                         ) {
                             DeviceIdentityDecision.RELOAD_AND_CANCEL ->
-                                identityChange =
-                                    ConnectedSignalSlingerIdentityChangedException(
-                                        expectedIdentity = expectedIdentity.observation,
-                                        observedIdentity = result.observation,
-                                        target = resolvedTransport.target,
-                                    )
+                                observedIdentity = result.observation
                             DeviceIdentityDecision.CONTINUE,
                             DeviceIdentityDecision.CANCEL,
                             -> Unit
@@ -604,8 +581,8 @@ object AndroidSessionController {
                     connectedDeviceIdentityProbeInFlight = false
                 }
             }
-            identityChange?.let { change ->
-                scheduleConnectedSignalSlingerReload(context, change)
+            observedIdentity?.let { observed ->
+                scheduleConnectedSignalSlingerReload(context, expectedIdentity.target, expectedIdentity.observation, observed)
             }
         }
     }
@@ -663,7 +640,7 @@ object AndroidSessionController {
                 requestedTarget = requestedTarget,
                 allowUsbAutoDetect = false,
                 missingMessage = "Device is no longer connected.",
-                verifyLoadedDeviceIdentity = false,
+                operationSnapshot = null,
             ) { target, transport ->
                 resolvedTarget = target
                 val targetIsArduconTransport =
@@ -1154,6 +1131,7 @@ object AndroidSessionController {
     private fun connectAndLoadAfterUsbStartupWarmup(
         transport: DeviceTransport,
         onReportReceived: (() -> Unit)?,
+        setDefaultEventIfMissing: Boolean = true,
         afterCommand: ((
             command: String,
             state: DeviceSessionState,
@@ -1164,6 +1142,7 @@ object AndroidSessionController {
             ?: return DeviceSessionController.connectAndLoad(
                 transport = transport,
                 onReportReceived = onReportReceived,
+                setDefaultEventIfMissing = setDefaultEventIfMissing,
                 afterCommand = afterCommand,
             )
 
@@ -1244,6 +1223,7 @@ object AndroidSessionController {
             transport = usbTransport,
             startEditing = true,
             onReportReceived = onReportReceived,
+            setDefaultEventIfMissing = setDefaultEventIfMissing,
             afterCommand = afterCommand,
         )
         val loadedResult = mergeLoadResults(warmupResult, fullLoad)
@@ -1366,6 +1346,7 @@ object AndroidSessionController {
         requestedTarget: AndroidConnectionTarget? = null,
         requestedTargets: List<AndroidConnectionTarget>? = null,
         source: String = "ui",
+        reloadForReview: Boolean = false,
         failureStatusText: String = "No SignalSlinger found.",
         failureStatusIsError: Boolean = true,
         onComplete: ((Result<DeviceLoadResult>) -> Unit)? = null,
@@ -1427,18 +1408,19 @@ object AndroidSessionController {
                     requestedTarget = requestedTargetForAttempt,
                     allowUsbAutoDetect = allowUsbAutoDetect,
                     missingMessage = missingMessage,
-                    verifyLoadedDeviceIdentity = false,
+                    operationSnapshot = null,
                 ) { activeTarget, transport ->
                     resolvedTarget = activeTarget
                     val initialLoad = connectAndLoadAfterUsbStartupWarmup(
                         transport = transport,
                         onReportReceived = ::markSignalSlingerReadInFlight,
+                        setDefaultEventIfMissing = !reloadForReview,
                         afterCommand = { command, state, activeTransport ->
                             drainResidualStartupReportAfterVer(
                                 command = command,
                                 state = state,
                                 transport = activeTransport,
-                            ) ?: if (!runningEventChoiceMade && command.equals("EVT", ignoreCase = true) && activeEventSummary(state) != null) {
+                            ) ?: if (!reloadForReview && !runningEventChoiceMade && command.equals("EVT", ignoreCase = true) && activeEventSummary(state) != null) {
                                 runningEventChoiceMade = true
                                 pauseRunningEventAfterEvtIfNeeded(
                                     command = command,
@@ -1659,6 +1641,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -1748,6 +1731,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -1860,6 +1844,7 @@ object AndroidSessionController {
                         requestedTarget = null,
                         allowUsbAutoDetect = false,
                         missingMessage = "SignalSlinger is no longer connected.",
+                        operationSnapshot = sessionState.snapshot,
                     ) { target, transport ->
                         resolvedTarget = target
                         val editedSettings = editableSettings.copy(
@@ -1953,6 +1938,7 @@ object AndroidSessionController {
                         requestedTarget = null,
                         allowUsbAutoDetect = false,
                         missingMessage = "SignalSlinger is no longer connected.",
+                        operationSnapshot = sessionState.snapshot,
                     ) { target, transport ->
                         resolvedTarget = target
                         val editedSettings = editableSettings.copy(
@@ -2183,6 +2169,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 val command = ThermalShutdownSupport.commandForCelsius(
                     validatedThreshold,
@@ -2273,6 +2260,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 val command = ThermalShutdownSupport.commandForEnabled(enabled, snapshot.info.productName)
                 val sentAtMs = System.currentTimeMillis()
@@ -2371,6 +2359,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -2458,6 +2447,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val responseLines = mutableListOf<String>()
@@ -2600,6 +2590,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -2689,6 +2680,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -2794,6 +2786,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings =
@@ -2933,6 +2926,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 DeviceSessionController.submitEdits(
@@ -3052,6 +3046,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -3147,6 +3142,8 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
+                eventChange = true,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -3256,6 +3253,8 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
+                eventChange = true,
             ) { target, transport ->
                 resolvedTarget = target
                 val editedSettings = editableSettings.copy(
@@ -3392,6 +3391,8 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
+                eventChange = true,
             ) { target, transport ->
                 resolvedTarget = target
                 val editRequest = ScheduleSubmitSupport.daysToRunEdit(
@@ -3604,6 +3605,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 performAlignedTimeSync(
@@ -3781,6 +3783,7 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val estimatedWriteDelayMillis = synchronized(this@AndroidSessionController) { cachedManualWriteDelayMillis } ?: 0L
@@ -4017,6 +4020,8 @@ object AndroidSessionController {
                             requestedTarget = null,
                             allowUsbAutoDetect = false,
                             missingMessage = "SignalSlinger is no longer connected.",
+                            operationSnapshot = sessionState.snapshot,
+                            eventChange = true,
                         ) { target, transport ->
                             resolvedTarget = target
                             val editedSettings = editRequest.applyTo(editableSettings)
@@ -4181,6 +4186,8 @@ object AndroidSessionController {
                             requestedTarget = null,
                             allowUsbAutoDetect = false,
                             missingMessage = "SignalSlinger is no longer connected.",
+                            operationSnapshot = sessionState.snapshot,
+                            eventChange = true,
                         ) { target, transport ->
                             resolvedTarget = target
                             val editedSettings = editRequest.applyTo(editableSettings)
@@ -4536,6 +4543,7 @@ object AndroidSessionController {
             requestedTarget = null,
             allowUsbAutoDetect = false,
             missingMessage = "SignalSlinger is no longer connected.",
+            operationSnapshot = sessionState.snapshot,
         ) { target, transport ->
             val tmpCommand = "TMP"
             val batCommand = "BAT"
@@ -4743,47 +4751,7 @@ object AndroidSessionController {
         return LoadedSignalSlingerIdentity(target, snapshot.info.deviceIdentityObservation())
     }
 
-    private fun verifyLoadedSignalSlingerIdentity(
-        resolvedTarget: AndroidConnectionTarget,
-        transport: DeviceTransport,
-    ) {
-        val expectedIdentity =
-            synchronized(this) {
-                loadedSignalSlingerIdentityLocked()
-            } ?: return
-        if (
-            !androidTargetsShareSignalSlingerSerialLink(
-                expected = expectedIdentity.target,
-                observed = resolvedTarget,
-                signalSlingerBaudRate = signalSlingerAppBaudRate,
-            )
-        ) {
-            return
-        }
-
-        val result = DeviceSessionController.probeDeviceIdentity(transport)
-        when (
-            result
-                .comparisonWith(expectedIdentity.observation)
-                .decisionFor(DeviceIdentityCheckPurpose.BEFORE_OPERATION)
-        ) {
-            DeviceIdentityDecision.CONTINUE -> return
-            DeviceIdentityDecision.RELOAD_AND_CANCEL ->
-                throw ConnectedSignalSlingerIdentityChangedException(
-                    expectedIdentity = expectedIdentity.observation,
-                    observedIdentity = result.observation,
-                    target = resolvedTarget,
-                )
-            DeviceIdentityDecision.CANCEL -> Unit
-        }
-        throw ConnectedSignalSlingerIdentityUnavailableException(
-            expectedIdentity = expectedIdentity.observation,
-            target = resolvedTarget,
-            probeResult = result,
-        )
-    }
-
-    private fun logIdentityProbeFailure(failure: ConnectedSignalSlingerIdentityUnavailableException) {
+    private fun logIdentityProbeFailure(failure: DeviceIdentityCheckException) {
         appendSessionLogEntries(
             title = "Device Identity Check",
             entries =
@@ -4794,16 +4762,8 @@ object AndroidSessionController {
                             AndroidLogCategory.APP,
                         ),
                     )
-                    add(
-                        AndroidLogEntry(
-                            "No recognizable device identity report was received after " +
-                                "${failure.probeResult.attemptCount} attempts; " +
-                                "${failure.probeResult.linesReceived.size} response lines were captured.",
-                            AndroidLogCategory.APP,
-                        ),
-                    )
                     addAll(
-                        failure.probeResult.traceEntries.map { trace ->
+                        failure.result.traceEntries.map { trace ->
                             AndroidLogEntry(
                                 "${trace.direction.label}(identity check) ${trace.payload}",
                                 AndroidLogCategory.SERIAL,
@@ -4817,20 +4777,22 @@ object AndroidSessionController {
 
     private fun scheduleConnectedSignalSlingerReload(
         context: Context,
-        identityChange: ConnectedSignalSlingerIdentityChangedException,
+        target: AndroidConnectionTarget,
+        expected: DeviceIdentityObservation,
+        observed: DeviceIdentityObservation,
     ) {
         val shouldReload =
             synchronized(this) {
                 val currentIdentity = loadedSignalSlingerIdentityLocked()
                 if (
                     connectedDeviceIdentityReloadInProgress ||
-                    currentIdentity?.observation != identityChange.expectedIdentity ||
-                    currentIdentity.target != identityChange.target
+                    currentIdentity?.observation != expected ||
+                    currentIdentity.target != target
                 ) {
                     false
                 } else {
                     connectedDeviceIdentityReloadInProgress = true
-                    statusText = "Different SignalSlinger detected; reloading settings..."
+                    statusText = "Reloading SignalSlinger settings..."
                     statusIsError = false
                     true
                 }
@@ -4839,12 +4801,10 @@ object AndroidSessionController {
             return
         }
 
-        val previousLabel = identityChange.expectedIdentity.deviceIdentityLabel()
-        val nextLabel = identityChange.observedIdentity.deviceIdentityLabel()
         logAppEvent(
             title = "device-change",
             lines = listOf(
-                "Different SignalSlinger detected on ${identityChange.target.label}: $previousLabel was replaced by $nextLabel.",
+                observed.reloadReason(expected, target.label),
                 "Discarding cached settings, reloading the attached device, and checking its firmware.",
             ),
         )
@@ -4852,13 +4812,15 @@ object AndroidSessionController {
         mainHandler.post {
             runProbe(
                 context = context.applicationContext,
-                requestedTarget = identityChange.target,
+                requestedTargets = listOf(target),
+                reloadForReview = true,
                 source = "identity-change",
-                failureStatusText = "Different SignalSlinger detected, but its settings could not be reloaded.",
+                failureStatusText = "Settings could not be reloaded. Select Find Device to try again.",
                 failureStatusIsError = true,
-            ) {
+            ) { reload ->
                 synchronized(this) {
                     connectedDeviceIdentityReloadInProgress = false
+                    if (reload.isSuccess) statusText = "Settings reloaded. Review them before applying your edit."
                 }
                 notifyListeners()
             }
@@ -4871,7 +4833,8 @@ object AndroidSessionController {
         requestedTarget: AndroidConnectionTarget?,
         allowUsbAutoDetect: Boolean,
         missingMessage: String,
-        verifyLoadedDeviceIdentity: Boolean = true,
+        operationSnapshot: DeviceSnapshot?,
+        eventChange: Boolean = false,
         block: (AndroidConnectionTarget, DeviceTransport) -> T,
     ): Result<T> {
         val resolvedTransport =
@@ -4885,24 +4848,34 @@ object AndroidSessionController {
         val result = synchronized(transportLock) {
             try {
                 resolvedTransport.transport.connect()
-                if (verifyLoadedDeviceIdentity) {
-                    verifyLoadedSignalSlingerIdentity(
-                        resolvedTarget = resolvedTransport.target,
-                        transport = resolvedTransport.transport,
-                    )
+                val info = operationSnapshot?.info
+                val target = resolvedTransport.target
+                val transport = resolvedTransport.transport
+                val value = if (info != null && info.productName.equals("SignalSlinger", ignoreCase = true)) {
+                    // Use the snapshot captured by the caller, even if a reload finished while this edit waited.
+                    val loadedTarget = synchronized(this) { latestLoadedTarget }
+                    check(loadedTarget != null && androidTargetsShareSignalSlingerSerialLink(loadedTarget, target, signalSlingerAppBaudRate)) {
+                        "The connection changed. Select Find Device and review the settings before trying again."
+                    }
+                    DeviceSessionController.withVerifiedDevice(transport, info.deviceIdentityObservation(), target.label, eventChange) {
+                        block(target, transport)
+                    }
+                } else {
+                    block(target, transport)
                 }
-                Result.success(block(resolvedTransport.target, resolvedTransport.transport))
+                Result.success(value)
             } catch (error: Throwable) {
                 Result.failure(error)
             } finally {
                 resolvedTransport.transport.disconnect()
             }
         }
-        when (val failure = result.exceptionOrNull()) {
-            is ConnectedSignalSlingerIdentityChangedException ->
-                scheduleConnectedSignalSlingerReload(context, failure)
-            is ConnectedSignalSlingerIdentityUnavailableException ->
-                logIdentityProbeFailure(failure)
+        val failure = result.exceptionOrNull()
+        if (failure is DeviceIdentityCheckException) {
+            logIdentityProbeFailure(failure)
+            if (failure.decision == DeviceIdentityDecision.RELOAD_AND_CANCEL) {
+                scheduleConnectedSignalSlingerReload(context, resolvedTransport.target, failure.expected, failure.result.observation)
+            }
         }
         return result
     }
@@ -5718,6 +5691,7 @@ object AndroidSessionController {
                         requestedTarget = null,
                         allowUsbAutoDetect = false,
                         missingMessage = "Device is no longer connected.",
+                        operationSnapshot = sessionState.snapshot,
                     ) { target, transport ->
                         resolvedTarget = target
                         DeviceSessionController.submitEdits(
@@ -5813,6 +5787,8 @@ object AndroidSessionController {
                 requestedTarget = null,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
+                eventChange = true,
             ) { target, transport ->
                 resolvedTarget = target
                 val responseLines = mutableListOf<String>()
@@ -5955,6 +5931,7 @@ object AndroidSessionController {
                 requestedTarget = requestedTarget,
                 allowUsbAutoDetect = false,
                 missingMessage = "SignalSlinger is no longer connected.",
+                operationSnapshot = sessionState.snapshot,
             ) { target, transport ->
                 resolvedTarget = target
                 val sentAtMs = System.currentTimeMillis()
@@ -6144,6 +6121,7 @@ object AndroidSessionController {
                             requestedTarget = AndroidConnectionTarget.Usb(start.deviceName, signalSlingerAppBaudRate),
                             allowUsbAutoDetect = false,
                             missingMessage = "SignalSlinger is no longer connected.",
+                            operationSnapshot = start.backupSnapshot,
                         ) { _, _ -> Unit }.getOrThrow()
                     }
                     val usbDevice = resolveUsbDevice(usbManager, start.deviceName)
@@ -6227,7 +6205,7 @@ object AndroidSessionController {
                             requestedTarget = AndroidConnectionTarget.Usb(start.deviceName, signalSlingerAppBaudRate),
                             allowUsbAutoDetect = false,
                             missingMessage = "SignalSlinger is no longer connected.",
-                            verifyLoadedDeviceIdentity = false,
+                            operationSnapshot = null,
                         ) { _, transport ->
                             DeviceSessionController.submitEdits(
                                 state = initial.result.state,
@@ -6759,7 +6737,7 @@ object AndroidSessionController {
             requestedTarget = AndroidConnectionTarget.Usb(deviceName, appBaudRate),
             allowUsbAutoDetect = true,
             missingMessage = "$productLabel is no longer connected.",
-            verifyLoadedDeviceIdentity = false,
+            operationSnapshot = null,
         ) { _, transport ->
             val initialLoad = connectAndLoadAfterUsbStartupWarmup(
                 transport = transport,
@@ -6814,7 +6792,7 @@ object AndroidSessionController {
             requestedTarget = AndroidConnectionTarget.Usb(deviceName, signalSlingerAppBaudRate),
             allowUsbAutoDetect = false,
             missingMessage = "SignalSlinger is no longer connected.",
-            verifyLoadedDeviceIdentity = false,
+            operationSnapshot = null,
         ) { _, transport ->
             performAlignedTimeSync(
                 transport = transport,

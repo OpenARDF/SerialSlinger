@@ -3,6 +3,9 @@ package com.openardf.serialslinger.transport
 import com.openardf.serialslinger.protocol.SignalSlingerFirmwareSupport
 
 interface DeviceTransport {
+    // Only a direct USB link configured for the SignalSlinger application may change mesh mode.
+    val isSignalSlingerApplicationUsb: Boolean get() = false
+
     fun connect()
 
     fun disconnect()
