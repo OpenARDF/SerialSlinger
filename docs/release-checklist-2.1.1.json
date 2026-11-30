@@ -27,40 +27,40 @@
     {
       "id": "release-preflight",
       "description": "Run the jDeploy release preflight and record the package version, target tag, workflow target, and desktop bundle verification evidence.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "just release-check prepared and verified the desktop bundle for serialslinger@2.1.1, v2.1.1, targeting GitHub Releases.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "android-signing",
       "description": "Build the release AAB with the Play upload key, verify its JAR signature, and confirm its SHA-256 certificate fingerprint matches the expected upload certificate.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "just android-signing-check verified the release AAB JAR signature and matched the repository's pinned upload certificate. SHA-256 of the signed 2.1.1 (35) bundle: 00fc2950571b60e1353e5ebe1a0263d5d1280286286e0f61fc0b277b4879156c.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "android-native-compatibility",
       "description": "Verify 16 KB AAB packaging and ELF alignment, then record the successful hosted Android 15 16 KB emulator run.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "The signed com.SerialSlinger.openardf 2.1.1 bundle passed 16 KB packaging and native-library validation. The Android 15 16 KB emulator smoke passed in https://github.com/OpenARDF/SerialSlinger/actions/runs/46540488607/job/142277566268.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "dependency-audit",
       "description": "Run the production dependency audit at low severity and record zero known vulnerabilities.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "The production npm dependency audit passed at low severity with zero known vulnerabilities.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "static-analysis",
       "description": "Run actionlint, ShellCheck, shfmt check mode, and git diff --check with no unwaived findings.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "just release-check passed the repository static checks including actionlint, ShellCheck, shfmt and whitespace. git diff --check also passed for the complete candidate diff.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
@@ -99,40 +99,40 @@
     {
       "id": "macos-installed-smoke",
       "description": "Install the release candidate through jDeploy on macOS and run the isolated installed-package probe through the genuine native launcher.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "jDeploy installed 2.1.1 on macOS, passed all three installation checks and launched the native installed-package smoke successfully. The npm pack preview reported 2.1.1.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "windows-intel-x64-smoke",
       "description": "Install and launch the packaged Windows Intel x64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "The Windows x64 candidate installed and launched successfully in https://github.com/OpenARDF/SerialSlinger/actions/runs/46540488571/job/142277566532.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "windows-arm64-smoke",
       "description": "Install and launch the packaged Windows ARM64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "The Windows ARM64 candidate installed and launched successfully in https://github.com/OpenARDF/SerialSlinger/actions/runs/46540488571/job/142277566931.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "linux-intel-x64-smoke",
       "description": "Install and launch the packaged Linux Intel x64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "The Linux x64 candidate installed and launched successfully in https://github.com/OpenARDF/SerialSlinger/actions/runs/46540488605/job/142277566547.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "linux-arm64-smoke",
       "description": "Install and launch the packaged Linux ARM64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "The Linux ARM64 candidate installed and launched successfully in https://github.com/OpenARDF/SerialSlinger/actions/runs/46540488605/job/142277566895.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
@@ -147,8 +147,8 @@
     {
       "id": "merged-to-main",
       "description": "Squash-merge the verified release candidate pull request into protected main and record the resulting exact source commit and successful required check.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "PR #17 squash-merged into protected main as e7853b73de50029eac89ac526dc1712c9efb8050. The required desktop, Android, lint and release-script check passed in https://github.com/OpenARDF/SerialSlinger/actions/runs/46540488570. The merged tree matches the verified candidate.",
       "skipReason": "",
       "skipRequestedBy": ""
     }
