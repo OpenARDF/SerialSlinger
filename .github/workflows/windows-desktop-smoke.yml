@@ -158,3 +158,87 @@ jobs:
             ~\.jdeploy\log\**
             ~\AppData\Roaming\SerialSlinger\logs\**
             shared\build\reports\**
+
+  published-x64-verification:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+    name: Verify the published Windows x64 download
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Require a native x64 runner
+        shell: pwsh
+        run: |
+          if ((node -p process.arch) -ne "x64") {
+            throw "Expected an x64 Node process on the native x64 runner."
+          }
+      - name: Download the published x64 installer
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          gh release download $env:RELEASE_TAG `
+            --repo $env:GITHUB_REPOSITORY `
+            --pattern 'SerialSlinger.Installer-win-x64-*.exe' `
+            --dir release-assets
+          $installers = @(Get-ChildItem release-assets -File -Filter '*.exe')
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one Windows x64 installer, found $($installers.Count)."
+          }
+      - name: Install and probe the published x64 release
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Expected a release tag such as v2.0.24."
+          }
+          $installer = Get-ChildItem release-assets -File -Filter '*.exe' | Select-Object -First 1
+          # Public jDeploy installers bootstrap their installer package before installing the app.
+          foreach ($arguments in @('--jdeploy:update', '--jdeploy:command=install')) {
+            $process = Start-Process -FilePath $installer.FullName -ArgumentList $arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              throw "Installer command $arguments exited $($process.ExitCode)."
+            }
+          }
+          $packageVersion = $env:RELEASE_TAG.Substring(1)
+          node scripts/jdeploy-local-smoke.mjs `
+            --probe-only $packageVersion `
+            --source https://github.com/OpenARDF/SerialSlinger
+
+  published-java-payload:
+    name: Launch the published Java package on Windows
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag == 'v2.1.1'
+    strategy:
+      matrix:
+        runner: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: microsoft
+          java-version: "17"
+      - name: Download, verify and launch the released application
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v2.1.1 --repo $env:GITHUB_REPOSITORY --pattern serialslinger-2.1.1.tgz
+          $hash = (Get-FileHash serialslinger-2.1.1.tgz -Algorithm SHA256).Hash
+          if ($hash -ne 'c95445aebdd5efa90c02db7770d5c0a0b41b1fed423969bb0e8f5bc2eebead4f') {
+            throw "Unexpected published application digest"
+          }
+          tar -xzf serialslinger-2.1.1.tgz
+          java -jar package/jdeploy-bundle/SerialSlinger-jdeploy.jar --installed-package-smoke proof.txt
+          if ($LASTEXITCODE -ne 0 -or ((Get-Content proof.txt) -notcontains 'packageVersion=2.1.1')) {
+            throw "Published Java application did not report 2.1.1"
+          }
+          Get-Content proof.txt
