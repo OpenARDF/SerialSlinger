@@ -12,6 +12,7 @@ import com.openardf.serialslinger.platform.platformCurrentTimeMillis
 import com.openardf.serialslinger.platform.platformSleep
 import com.openardf.serialslinger.protocol.DeviceReportUpdate
 import com.openardf.serialslinger.protocol.SignalSlingerFirmwareSupport
+import com.openardf.serialslinger.protocol.SignalSlingerFirmwareVersion
 import com.openardf.serialslinger.protocol.SignalSlingerProtocolCodec
 import com.openardf.serialslinger.transport.DeviceTransport
 
@@ -50,8 +51,10 @@ data class DeviceIdentityObservation(
 
 fun DeviceIdentityObservation.comparisonWith(expected: DeviceIdentityObservation): DeviceIdentityComparison =
     when {
-        !expected.recognizedInfoResponse || !recognizedInfoResponse ->
+        !recognizedInfoResponse ->
             DeviceIdentityComparison.UNAVAILABLE
+        !expected.recognizedInfoResponse ->
+            DeviceIdentityComparison.NEWLY_IDENTIFIED
         expected.deviceUniqueId == null && deviceUniqueId == null ->
             DeviceIdentityComparison.INDISTINGUISHABLE
         expected.deviceUniqueId == deviceUniqueId ->
@@ -63,7 +66,8 @@ fun DeviceIdentityObservation.comparisonWith(expected: DeviceIdentityObservation
 fun DeviceInfo.deviceIdentityObservation(): DeviceIdentityObservation =
     DeviceIdentityObservation(
         recognizedInfoResponse =
-            identityReportReceived ||
+            (identityReportReceived && deviceUniqueId != null &&
+                (productName == null || productName.equals("SignalSlinger", ignoreCase = true))) ||
                 (
                     productName.equals("SignalSlinger", ignoreCase = true) &&
                         softwareVersion != null &&
@@ -78,6 +82,7 @@ fun DeviceIdentityObservation.deviceIdentityLabel(): String =
 
 enum class DeviceIdentityComparison {
     MATCH,
+    NEWLY_IDENTIFIED,
     CHANGED,
     INDISTINGUISHABLE,
     UNAVAILABLE,
@@ -97,7 +102,7 @@ enum class DeviceIdentityDecision {
 fun DeviceIdentityComparison.decisionFor(purpose: DeviceIdentityCheckPurpose): DeviceIdentityDecision {
     return when (this) {
         DeviceIdentityComparison.MATCH -> DeviceIdentityDecision.CONTINUE
-        DeviceIdentityComparison.CHANGED -> DeviceIdentityDecision.RELOAD_AND_CANCEL
+        DeviceIdentityComparison.NEWLY_IDENTIFIED, DeviceIdentityComparison.CHANGED -> DeviceIdentityDecision.RELOAD_AND_CANCEL
         DeviceIdentityComparison.INDISTINGUISHABLE -> DeviceIdentityDecision.CONTINUE
         DeviceIdentityComparison.UNAVAILABLE ->
             if (purpose == DeviceIdentityCheckPurpose.PASSIVE) {
@@ -107,6 +112,43 @@ fun DeviceIdentityComparison.decisionFor(purpose: DeviceIdentityCheckPurpose): D
             }
     }
 }
+
+fun DeviceIdentityObservation.reloadReason(expected: DeviceIdentityObservation, port: String): String =
+    if (expected.recognizedInfoResponse) {
+        "The SignalSlinger on $port changed from " +
+            "${expected.deviceIdentityLabel()} to ${deviceIdentityLabel()}."
+    } else {
+        "Identified ${deviceIdentityLabel()} on $port. The previous settings load did not establish its identity."
+    }
+
+class DeviceIdentityCheckException(
+    val port: String,
+    val expected: DeviceIdentityObservation,
+    val result: DeviceIdentityProbeResult,
+    val decision: DeviceIdentityDecision,
+    eventChange: Boolean,
+) : IllegalStateException(
+    buildString {
+        val label = port.removePrefix("\\\\.\\")
+        if (decision == DeviceIdentityDecision.RELOAD_AND_CANCEL) {
+            append(result.observation.reloadReason(expected, label))
+            append(" Reloading settings. Review the attached transmitter before applying your edit.")
+        } else {
+            append(
+                when {
+                    result.linesReceived.none { it.isNotBlank() } -> "No reply was received on $label."
+                    result.linesReceived.any {
+                        SignalSlingerProtocolCodec.parseReportLine(it)?.deviceInfoPatch?.productName.equals("SignalSlinger", ignoreCase = true)
+                    } ->
+                        "SignalSlinger answered on $label, but its device ID could not be read."
+                    else -> "Serial data was received on $label, but the transmitter could not be identified."
+                },
+            )
+            append(if (eventChange) " Your event change was not sent." else " The requested operation was not performed.")
+            append(" Connect the USB cable directly to the transmitter, then select Find Device.")
+        }
+    },
+)
 
 enum class SerialTraceDirection {
     TX,
@@ -142,87 +184,62 @@ data class DeviceSubmitResult(
 )
 
 object DeviceSessionController {
-    fun probeDeviceIdentity(transport: DeviceTransport): DeviceIdentityProbeResult {
-        val linesReceived = mutableListOf<String>()
-        val traceEntries = mutableListOf<SerialTraceEntry>()
-
-        fun sendAndRead(command: String): List<String> {
-            val sentAtMs = platformCurrentTimeMillis()
-            transport.sendCommands(listOf(command))
-            traceEntries += SerialTraceEntry(sentAtMs, SerialTraceDirection.TX, command)
-
-            val responseLines = transport.readAvailableLines()
-            val receivedAtMs = platformCurrentTimeMillis()
-            linesReceived += responseLines
-            traceEntries += responseLines.map { line ->
-                SerialTraceEntry(receivedAtMs, SerialTraceDirection.RX, line)
-            }
-            return responseLines
+    fun <T> withVerifiedDevice(
+        transport: DeviceTransport,
+        expected: DeviceIdentityObservation,
+        port: String,
+        eventChange: Boolean,
+        operation: () -> T,
+    ): T {
+        val result = probeDeviceIdentity(transport)
+        val decision = result.comparisonWith(expected).decisionFor(DeviceIdentityCheckPurpose.BEFORE_OPERATION)
+        if (decision != DeviceIdentityDecision.CONTINUE) {
+            throw DeviceIdentityCheckException(port, expected, result, decision, eventChange)
         }
-
-        fun preUidSignalSlingerObserved(responseLines: List<String>): Boolean =
-            responseLines
-                .mapNotNull { line ->
-                    SignalSlingerProtocolCodec.parseReportLine(line)?.deviceInfoPatch
-                }
-                .any { patch ->
-                    patch.productName.equals("SignalSlinger", ignoreCase = true) &&
-                        patch.softwareVersion != null &&
-                        !SignalSlingerFirmwareSupport.supportsDeviceUniqueId(patch.softwareVersion)
-                }
-
-        repeat(DEVICE_IDENTITY_PROBE_ATTEMPTS) { attemptIndex ->
-            val responseLines = sendAndRead("INF")
-            val deviceInfoPatches = responseLines.mapNotNull { line ->
-                SignalSlingerProtocolCodec.parseReportLine(line)?.deviceInfoPatch
-            }
-            val infoPatches = deviceInfoPatches.filter { it.identityReportReceived == true }
-            if (infoPatches.isNotEmpty()) {
-                return DeviceIdentityProbeResult(
-                    deviceUniqueId = infoPatches.mapNotNull { it.deviceUniqueId }.lastOrNull(),
-                    recognizedInfoResponse = true,
-                    attemptCount = attemptIndex + 1,
-                    linesReceived = linesReceived,
-                    traceEntries = traceEntries,
-                )
-            }
-            if (preUidSignalSlingerObserved(responseLines)) {
-                return DeviceIdentityProbeResult(
-                    deviceUniqueId = null,
-                    recognizedInfoResponse = true,
-                    attemptCount = attemptIndex + 1,
-                    linesReceived = linesReceived,
-                    traceEntries = traceEntries,
-                )
-            }
-            val legacyHelpResponse = responseLines.any { line ->
-                line.trim().equals("* Commands:", ignoreCase = true)
-            }
-            if (attemptIndex == 0 && legacyHelpResponse) {
-                val versionResponseLines = sendAndRead("VER")
-                if (preUidSignalSlingerObserved(versionResponseLines)) {
-                    return DeviceIdentityProbeResult(
-                        deviceUniqueId = null,
-                        recognizedInfoResponse = true,
-                        attemptCount = attemptIndex + 1,
-                        linesReceived = linesReceived,
-                        traceEntries = traceEntries,
-                    )
-                }
-            }
-            if (attemptIndex < DEVICE_IDENTITY_PROBE_ATTEMPTS - 1) {
-                platformSleep(DEVICE_IDENTITY_PROBE_RETRY_SETTLE_MS)
-            }
-        }
-
-        return DeviceIdentityProbeResult(
-            deviceUniqueId = null,
-            recognizedInfoResponse = false,
-            attemptCount = DEVICE_IDENTITY_PROBE_ATTEMPTS,
-            linesReceived = linesReceived,
-            traceEntries = traceEntries,
-        )
+        // Only identity reads can retry. Once a write starts, its delivery may be ambiguous.
+        return operation()
     }
+
+    fun probeDeviceIdentity(transport: DeviceTransport): DeviceIdentityProbeResult {
+        val lines = mutableListOf<String>()
+        val trace = mutableListOf<SerialTraceEntry>()
+        var attempts = 0
+
+        fun read(command: String): List<String> = exchange(transport, command, trace).also { lines += it }
+        fun result(info: DeviceInfo) = DeviceIdentityProbeResult(
+            deviceUniqueId = info.deviceUniqueId,
+            recognizedInfoResponse = info.deviceIdentityObservation().recognizedInfoResponse,
+            attemptCount = attempts,
+            linesReceived = lines,
+            traceEntries = trace,
+        )
+
+        repeat(DEVICE_IDENTITY_PROBE_ATTEMPTS) {
+            attempts++
+            val response = read("INF")
+            val info = reportedInfo(response)
+            if (info.deviceIdentityObservation().recognizedInfoResponse) return result(info)
+
+            val helpOnly = response.any { it.trim().equals("* Commands:", ignoreCase = true) }
+            if (attempts == 1 && (transport.isSignalSlingerApplicationUsb || helpOnly)) {
+                // A previous settings load cannot prove what is on this port now. Require
+                // a live SignalSlinger version reply before sending the mesh escape.
+                val version = reportedInfo(read("VER"))
+                if (version.deviceUniqueId == null && version.deviceIdentityObservation().recognizedInfoResponse) return result(version)
+                if (canExitMeshMode(transport, version)) read(EXIT_MESH_MODE)
+            }
+            if (attempts < DEVICE_IDENTITY_PROBE_ATTEMPTS) platformSleep(DEVICE_IDENTITY_PROBE_RETRY_SETTLE_MS)
+        }
+        return result(DeviceInfo())
+    }
+
+    private fun reportedInfo(lines: List<String>): DeviceInfo =
+        requireNotNull(DeviceSessionWorkflow.ingestReportLines(DeviceSessionWorkflow.connected(), lines).snapshot).info
+
+    private fun canExitMeshMode(transport: DeviceTransport, info: DeviceInfo): Boolean =
+        transport.isSignalSlingerApplicationUsb && info.productName.equals("SignalSlinger", ignoreCase = true) &&
+            SignalSlingerFirmwareVersion.parse(info.softwareVersion) != null &&
+            SignalSlingerFirmwareSupport.supportsDeviceUniqueId(info.softwareVersion)
 
     fun connectAndLoad(
         transport: DeviceTransport,
@@ -236,6 +253,7 @@ object DeviceSessionController {
         ) -> DeviceLoadInterventionResult?)? = null,
         suspendArduconTransmissions: Boolean = false,
         resumeArduconTransmissions: Boolean = true,
+        setDefaultEventIfMissing: Boolean = true,
     ): DeviceLoadResult {
         transport.connect()
         val connectedState = DeviceSessionWorkflow.connected(baseSettings)
@@ -248,6 +266,7 @@ object DeviceSessionController {
             afterCommand = afterCommand,
             suspendArduconTransmissions = suspendArduconTransmissions,
             resumeArduconTransmissions = resumeArduconTransmissions,
+            setDefaultEventIfMissing = setDefaultEventIfMissing,
         )
     }
 
@@ -264,6 +283,7 @@ object DeviceSessionController {
         ) -> DeviceLoadInterventionResult?)? = null,
         suspendArduconTransmissions: Boolean = false,
         resumeArduconTransmissions: Boolean = true,
+        setDefaultEventIfMissing: Boolean = true,
     ): DeviceLoadResult {
         val commands = mutableListOf<String>()
         val lines = mutableListOf<String>()
@@ -308,6 +328,9 @@ object DeviceSessionController {
             }
             progress?.invoke(commands.size, bootstrapCommands.size.coerceAtLeast(1))
         }
+
+        // Use this load's live bootstrap reply. A refresh may have started with a stale snapshot.
+        val bootstrapInfo = reportedInfo(lines)
 
         if (updatedState.snapshot?.info?.softwareVersion.isNullOrBlank() && updatedState.snapshot?.info?.productName.isNullOrBlank()) {
             val command = "INF"
@@ -392,14 +415,31 @@ object DeviceSessionController {
             progress?.invoke(commands.size, totalCommands.coerceAtLeast(1))
         }
 
-        updatedState = normalizeMissingEventType(
-            state = updatedState,
-            transport = transport,
-            commands = commands,
-            lines = lines,
-            traceEntries = traceEntries,
-            notifyReportReceived = ::notifyReportReceived,
-        )
+        if (signalSlingerLoaded && updatedState.snapshot?.info?.deviceUniqueId == null &&
+            canExitMeshMode(transport, bootstrapInfo)
+        ) {
+            commands += EXIT_MESH_MODE
+            lines += exchange(transport, EXIT_MESH_MODE, traceEntries)
+            updatedState = sendCommandAndIngest(
+                "INF", updatedState.preparingForIdentityReport(), transport, commands, lines, traceEntries, ::notifyReportReceived,
+            )
+            progress?.invoke(commands.size, commands.size)
+        }
+
+        // Selecting Classic writes EVT C. A reload for review must show the attached
+        // transmitter's settings even when it genuinely has no event selected.
+        if (setDefaultEventIfMissing &&
+            (!signalSlingerLoaded || updatedState.snapshot?.info?.deviceIdentityObservation()?.recognizedInfoResponse == true)
+        ) {
+            updatedState = normalizeMissingEventType(
+                state = updatedState,
+                transport = transport,
+                commands = commands,
+                lines = lines,
+                traceEntries = traceEntries,
+                notifyReportReceived = ::notifyReportReceived,
+            )
+        }
 
         // A probe without a UID cannot establish ownership of history from an earlier load.
         updatedState.snapshot?.let { snapshot ->
@@ -459,6 +499,8 @@ object DeviceSessionController {
         )
     }
 
+    // CR terminates any partial input so '@' is the first byte on a fresh firmware line.
+    private const val EXIT_MESH_MODE = "\r@"
     private const val DEVICE_IDENTITY_PROBE_ATTEMPTS = 3
     private const val DEVICE_IDENTITY_PROBE_RETRY_SETTLE_MS = 150L
 
@@ -522,6 +564,23 @@ object DeviceSessionController {
         }
     }
 
+    private fun exchange(
+        transport: DeviceTransport,
+        command: String,
+        traceEntries: MutableList<SerialTraceEntry>,
+    ): List<String> {
+        val sentAtMs = platformCurrentTimeMillis()
+        transport.sendCommands(listOf(command))
+        traceEntries += SerialTraceEntry(sentAtMs, SerialTraceDirection.TX, command.replace("\r", "\\r"))
+        if (command == EXIT_MESH_MODE) platformSleep(DEVICE_IDENTITY_PROBE_RETRY_SETTLE_MS)
+        val responseLines = transport.readAvailableLines()
+        val receivedAtMs = platformCurrentTimeMillis()
+        traceEntries += responseLines.map { line ->
+            SerialTraceEntry(receivedAtMs, SerialTraceDirection.RX, line)
+        }
+        return responseLines
+    }
+
     private fun sendCommandAndIngest(
         command: String,
         state: DeviceSessionState,
@@ -531,16 +590,9 @@ object DeviceSessionController {
         traceEntries: MutableList<SerialTraceEntry>,
         notifyReportReceived: (List<String>) -> Unit,
     ): DeviceSessionState {
-        val sentAtMs = platformCurrentTimeMillis()
-        transport.sendCommands(listOf(command))
-        traceEntries += SerialTraceEntry(sentAtMs, SerialTraceDirection.TX, command)
-        val responseLines = transport.readAvailableLines()
-        val receivedAtMs = platformCurrentTimeMillis()
+        val responseLines = exchange(transport, command, traceEntries)
         commands += command
         lines += responseLines
-        traceEntries += responseLines.map { line ->
-            SerialTraceEntry(receivedAtMs, SerialTraceDirection.RX, line)
-        }
         notifyReportReceived(responseLines)
         return DeviceSessionWorkflow.ingestReportLines(state, responseLines)
     }

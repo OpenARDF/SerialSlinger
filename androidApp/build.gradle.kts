@@ -37,7 +37,7 @@ android {
         applicationId = "com.SerialSlinger.openardf"
         minSdk = 24
         targetSdk = 37
-        versionCode = 34
+        versionCode = 35
         versionName = rootProject.extra["serialSlingerDisplayVersion"].toString()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PROJECT_URL", "\"${rootProject.extra["serialSlingerProjectUrl"]}\"")

@@ -310,7 +310,7 @@ class DeviceSessionControllerTest {
         assertEquals(DeviceIdentityComparison.CHANGED, uidA.comparisonWith(legacy))
         assertEquals(DeviceIdentityComparison.INDISTINGUISHABLE, legacy.comparisonWith(legacy))
         assertEquals(DeviceIdentityComparison.UNAVAILABLE, noResponse.comparisonWith(uidA))
-        assertEquals(DeviceIdentityComparison.UNAVAILABLE, uidA.comparisonWith(noResponse))
+        assertEquals(DeviceIdentityComparison.NEWLY_IDENTIFIED, uidA.comparisonWith(noResponse))
     }
 
     @Test
