@@ -43,8 +43,8 @@
     {
       "id": "android-native-compatibility",
       "description": "Verify 16 KB AAB packaging and ELF alignment, then record the successful hosted Android 15 16 KB emulator run.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "Bundle 36 passed 16 KB packaging and native compatibility checks. Android 15 16 KB emulator launch passed at https://github.com/OpenARDF/SerialSlinger/actions/runs/48785733793/job/149985474973.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
@@ -107,32 +107,32 @@
     {
       "id": "windows-intel-x64-smoke",
       "description": "Install and launch the packaged Windows Intel x64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "Windows x64 candidate installed and launched at https://github.com/OpenARDF/SerialSlinger/actions/runs/48785733802/job/149985476103.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "windows-arm64-smoke",
       "description": "Install and launch the packaged Windows ARM64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "Windows ARM64 candidate installed and launched at https://github.com/OpenARDF/SerialSlinger/actions/runs/48785733802/job/149985475556. The published native installer bootstrap is a separate check.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "linux-intel-x64-smoke",
       "description": "Install and launch the packaged Linux Intel x64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "Linux x64 candidate installed and launched at https://github.com/OpenARDF/SerialSlinger/actions/runs/48785733794/job/149985475340.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
     {
       "id": "linux-arm64-smoke",
       "description": "Install and launch the packaged Linux ARM64 app, or record an explicit skipped-check waiver with requester.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "Linux ARM64 candidate installed and launched at https://github.com/OpenARDF/SerialSlinger/actions/runs/48785733794/job/149985475759.",
       "skipReason": "",
       "skipRequestedBy": ""
     },
@@ -147,8 +147,8 @@
     {
       "id": "merged-to-main",
       "description": "Squash-merge the verified release candidate pull request into protected main and record the resulting exact source commit and successful required check.",
-      "status": "pending",
-      "evidence": "",
+      "status": "done",
+      "evidence": "PR #20 squash-merged to c2068ddaa7deb1bfc16ec245367e3322ddce6ae2 with an identical tree to the tested candidate. The required protected-main check passed at https://github.com/OpenARDF/SerialSlinger/actions/runs/48786651043.",
       "skipReason": "",
       "skipRequestedBy": ""
     }
