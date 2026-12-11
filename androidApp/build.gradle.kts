@@ -37,7 +37,7 @@ android {
         applicationId = "com.SerialSlinger.openardf"
         minSdk = 24
         targetSdk = 37
-        versionCode = 35
+        versionCode = 36
         versionName = rootProject.extra["serialSlingerDisplayVersion"].toString()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PROJECT_URL", "\"${rootProject.extra["serialSlingerProjectUrl"]}\"")
@@ -94,6 +94,11 @@ dependencies {
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
+}
+
+tasks.withType<Test>().configureEach {
+    // The clone wiring regression checks the real Android entry points without USB hardware.
+    systemProperty("serialslinger.repoRoot", rootProject.projectDir.absolutePath)
 }
 
 tasks.register("printAndroidReleaseSigningStatus") {

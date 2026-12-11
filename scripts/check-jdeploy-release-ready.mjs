@@ -96,7 +96,7 @@ const androidPlayWorkflowText = readFile(androidPlayWorkflowPath, "The Android P
 const buildWorkflowText = readFile(buildWorkflowPath, "The build-and-test workflow is missing.");
 const linuxSmokeWorkflowText = readFile(linuxSmokeWorkflowPath, "The Linux installed-package workflow is missing.");
 const windowsSmokeWorkflowText = readFile(windowsSmokeWorkflowPath, "The Windows installed-package workflow is missing.");
-const dependencyTodoText = readFile(dependencyTodoPath, "The dependency warning waiver is missing.");
+const dependencyTodoText = readFile(dependencyTodoPath, "The dependency review notes are missing.");
 const androidRegressionText = readFile(androidRegressionPath, "The Android hardware regression script is missing.");
 
 const gradleVersions = extractGradleVersions(buildGradleText);
@@ -118,10 +118,17 @@ for (const dependencyName of requiredLauncherDependencies) {
   ensure(packageJson.dependencies?.[dependencyName], `package.json is missing launcher dependency ${dependencyName}.`);
   ensure(bundledDependencies.includes(dependencyName), `package.json must bundle launcher dependency ${dependencyName}.`);
 }
-ensure(packageJson.overrides?.["brace-expansion"] === "1.1.21", "The patched brace-expansion override must remain at 1.1.21.");
-ensure(dependencyTodoText.includes("jDeploy 6.1.7"), "The jDeploy warning waiver must name the pinned tool version.");
-ensure(dependencyTodoText.includes("glob"), "The jDeploy warning waiver must cover the transitive glob notice.");
-ensure(dependencyTodoText.includes("inflight"), "The jDeploy warning waiver must cover the transitive inflight notice.");
+// npm ignores overrides on bundled packages. Keep the CLI's ShellJS separate
+// and check the resolved tree so a lockfile refresh cannot restore glob 7.
+const locked = packageLock.packages;
+ensure(packageJson.overrides?.jdeploy?.shelljs === "0.9.2" &&
+  locked["node_modules/jdeploy/node_modules/shelljs"]?.version === "0.9.2",
+  "Expected the isolated jDeploy CLI ShellJS dependency.");
+ensure(locked["node_modules/shelljs"]?.version === "0.10.0" && locked["node_modules/tar"]?.version === "8.1.7",
+  "Check the bundled ShellJS and tar versions before publishing.");
+ensure(!Object.keys(locked).some((key) => /node_modules\/(glob|inflight)$/.test(key)),
+  "The deprecated glob and inflight dependencies must stay out of the launcher and CLI.");
+ensure(dependencyTodoText.includes("jDeploy " + packageJson.devDependencies.jdeploy), "Document the pinned jDeploy version.");
 ensure(workflowText.includes("workflow_dispatch:"), "The jDeploy release workflow must be manually dispatched.");
 ensure(workflowText.includes("runs-on: macos-26"), "The release workflow must use the pinned macos-26 runner.");
 ensure(workflowText.includes("fetch-depth: 0"), "The release workflow must fetch full tag history for safe retries.");

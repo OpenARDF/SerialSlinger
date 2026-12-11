@@ -133,6 +133,11 @@ val generateDesktopVersionSource = tasks.register("generateDesktopVersionSource"
     }
 }
 
+tasks.named<Test>("desktopTest") {
+    // Lets the headless regression verify the Swing listener and passive reload wiring.
+    systemProperty("serialslinger.repoRoot", rootProject.projectDir.absolutePath)
+}
+
 tasks.register<JavaExec>("desktopSmokeRun") {
     group = "application"
     description = "Runs the SerialSlinger desktop smoke-test CLI."

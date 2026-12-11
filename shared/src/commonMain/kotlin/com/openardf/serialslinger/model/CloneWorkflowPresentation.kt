@@ -17,6 +17,12 @@ data class CloneWorkflowPresentation(
     val sourceLabel: String?,
     val attachedLabel: String?,
 ) {
+    val templateSummary: String?
+        get() = sourceLabel?.let { source ->
+            val display = if (attachedLabel == null) "" else " Display shows attached device settings."
+            "Saved clone template from $source.$display"
+        }
+
     val replacementConfirmationMessage: String?
         get() =
             if (loadMode == CloneTemplateLoadMode.REPLACE) {
