@@ -7,6 +7,7 @@ import com.openardf.serialslinger.model.ArduconFoxRole
 import com.openardf.serialslinger.model.ChampionshipSettingsSupport
 import com.openardf.serialslinger.model.CloneDeviceIdentitySupport
 import com.openardf.serialslinger.model.CloneTemplateEligibility
+import com.openardf.serialslinger.model.CloneClockReadback
 import com.openardf.serialslinger.model.CloneTemplateLoadMode
 import com.openardf.serialslinger.model.CloneWorkflowPresentation
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
@@ -1154,7 +1155,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             autoDetectPorts()
         }
         loadCloneTemplateButton.addActionListener { reloadCloneTemplateFromAttachedDevice() }
-        submitButton.addActionListener { cloneTimedEventSettings() }
+        // Only the Clone button captures a target for this operator request.
+        submitButton.addActionListener { loadedSnapshot?.let { cloneTimedEventSettings(it) } }
         updateCloneWorkflowControls()
         applyButton.toolTipText = "Make a change in a field, then click Apply."
         applyButton.addActionListener { commitFocusedEditorThenPendingImmediateEdit() }
@@ -3188,7 +3190,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         // Close the stale reply immediately so it cannot cover the replacement-device reload
         // or a firmware update offered after that reload.
         dismissRawCommandReplyDialog()
-        if (backgroundWorkInProgress) {
+        if (backgroundWorkInProgress || appMessageDialogVisible) {
             Timer(250) {
                 handleConnectedDeviceIdentityChanged(portPath, expectedIdentity, observedIdentity)
             }.apply {
@@ -3217,9 +3219,14 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         runInBackground(
             status = "Reloading SignalSlinger settings...",
             verifyConnectedIdentity = false,
+            onFailure = {
+                markConnectedPortAsUnresponsive("Settings could not be reloaded. Select Find Device to try again.")
+                applySnapshotToForm(null)
+                updateCloneWorkflowControls()
+            },
         ) {
             try {
-                val connection = loadPort(portPath, resetConnectedState = true, reloadForReview = true).copy(
+                val connection = loadPort(portPath, resetConnectedState = true, replacementIdentity = observedIdentity).copy(
                     loadLogTitle = "Device Change Reload",
                     loadLogLeadEntries = listOf(
                         DesktopLogEntry(
@@ -4258,7 +4265,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         }
     }
 
-    private fun cloneTimedEventSettings(skipClockWarning: Boolean = false) {
+    private fun cloneTimedEventSettings(selectedSnapshot: DeviceSnapshot, skipClockWarning: Boolean = false) {
         if (!cloneSessionTemplateLocked) {
             JOptionPane.showMessageDialog(this, "Load Clone Settings from a source device before cloning.")
             return
@@ -4270,6 +4277,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         val templateSourceDeviceUniqueId = cloneTemplateSourceDeviceUniqueId
         if (transport == null || state == null || snapshot == null || templateSettings == null) {
             JOptionPane.showMessageDialog(this, "Connect and load a supported device first.")
+            return
+        }
+        if (connectedDeviceIdentityReloadInProgress || state.connectionState != ConnectionState.CONNECTED ||
+            snapshot.info.deviceIdentityObservation() != selectedSnapshot.info.deviceIdentityObservation()
+        ) {
+            setStatus("The attached device changed. Review its settings, then select Clone again.")
             return
         }
         if (cloneTemplateEventWouldAlreadyBeRunning(templateSettings)) {
@@ -4295,9 +4308,14 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             ) {
                 ClockWarningChoice.CONTINUE -> Unit
                 ClockWarningChoice.SYNC_THEN_CONTINUE -> {
+                    // The clock dialog can dispatch USB monitoring events before the choice returns.
+                    if (loadedSnapshot?.info?.deviceIdentityObservation() != selectedSnapshot.info.deviceIdentityObservation()) {
+                        setStatus("The attached device changed. Review its settings, then select Clone again.")
+                        return
+                    }
                     syncDeviceTimeToSystem {
                         if (it) {
-                            Timer(1) { cloneTimedEventSettings(skipClockWarning = true) }.apply {
+                            Timer(1) { cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true) }.apply {
                                 isRepeats = false
                                 start()
                             }
@@ -4319,21 +4337,23 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
 
         runInBackground(
             status = "Cloning Timed Event Settings...",
-            // Clone intentionally targets a possibly swapped device. Its first
-            // operation refreshes that target before calculating any writes.
+            // SignalSlinger is verified again after the target settings read, at the write boundary.
             verifyConnectedIdentity = false,
         ) {
+            val selectedArducon = snapshot.info.productName.equals("Arducon", ignoreCase = true)
             val targetRefresh = DeviceSessionController.refreshFromDevice(
-                state,
+                if (selectedArducon) state else DeviceSessionWorkflow.connected(),
                 transport,
                 startEditing = true,
                 progress = { completed, total ->
                     setBusyProgressRange(0, 20, completed, total, commandProgressLabel(completed, total))
                 },
-                suspendArduconTransmissions = snapshot.info.productName.equals("Arducon", ignoreCase = true),
+                suspendArduconTransmissions = selectedArducon,
                 resumeArduconTransmissions = false,
+                setDefaultEventIfMissing = false,
             )
             val targetSnapshot = requireNotNull(targetRefresh.state.snapshot)
+            requireLoadResponses(requireNotNull(currentConnectedPortPath), targetRefresh)
             CloneDeviceIdentitySupport.requireDifferentDevice(
                 templateSourceDeviceUniqueId = templateSourceDeviceUniqueId,
                 targetDeviceUniqueId = targetSnapshot.info.deviceUniqueId,
@@ -4342,7 +4362,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             val validated = editable.toValidatedDeviceSettings()
             val writePlan = WritePlanner.create(targetSnapshot.settings, validated)
 
-            if (targetSnapshot.info.productName.equals("Arducon", ignoreCase = true)) {
+            if (selectedArducon && targetSnapshot.info.productName.equals("Arducon", ignoreCase = true)) {
                 setBusyProgress(20, 100, "Writing Arducon clone settings")
                 val submitResult = DeviceSessionController.submitEdits(
                     targetRefresh.state,
@@ -4376,15 +4396,17 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                     } else {
                         null
                     }
+                // The most recent clock write determines the readback, even if an earlier attempt measured better.
+                val lastSyncAttempt = syncResult?.attempts?.lastOrNull()
                 val finalRefresh =
-                    syncResult?.let { sync ->
+                    lastSyncAttempt?.let { attempt ->
                         mergeLoadResults(
                             refreshedWithClock,
                             DeviceLoadResult(
-                                state = sync.finalAttempt.state,
+                                state = attempt.state,
                                 commandsSent = emptyList(),
                                 linesReceived = emptyList(),
-                                traceEntries = buildSyncTraceEntries(sync),
+                                traceEntries = buildSyncTraceEntries(requireNotNull(syncResult)),
                             ),
                         )
                     } ?: refreshedWithClock
@@ -4398,14 +4420,21 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                         traceEntries = resume.traceEntries,
                     ),
                 )
+                val clockReadback = CloneClockReadback.from(
+                    timeWasWritten = false,
+                    lines = lastSyncAttempt?.let { it.submitResult.readbackLinesReceived + it.verificationSamples.flatMap { sample -> sample.responseLines } }
+                        ?: refreshedWithClock.linesReceived,
+                    phaseErrorMillis = if (lastSyncAttempt == null) clockSample?.second?.phaseErrorMillis else lastSyncAttempt.phaseErrorMillis,
+                    fineAdjustmentAttempts = syncResult?.attempts?.size ?: 0,
+                )
                 setBusyProgress(100, 100, "Done")
 
                 currentState = finalRefreshWithResume.state
                 loadedSnapshot = finalRefreshWithResume.state.snapshot
 
                 SwingUtilities.invokeLater {
-                    if (syncResult != null) {
-                        deviceTimeOffset = Duration.ofMillis(-(syncResult.finalAttempt.phaseErrorMillis ?: 0L))
+                    if (lastSyncAttempt != null) {
+                        deviceTimeOffset = clockReadback.phaseErrorMillis?.let { Duration.ofMillis(-it) }
                         lastDeviceTimeCheckAtMs = System.currentTimeMillis()
                     } else {
                         clockSample?.second?.let(::applyClockDisplayAnchor)
@@ -4424,38 +4453,33 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                                 category = DesktopLogCategory.APP,
                                 timestampMs = submitResult.submitTraceEntries.firstOrNull()?.timestampMs ?: System.currentTimeMillis(),
                             ),
-                        ),
+                        ) + clockReadback.summaryLines.map { DesktopLogEntry(it, DesktopLogCategory.APP) },
                         preRefreshResult = targetRefresh,
                         refreshResult = finalRefreshWithResume,
                         comparedFieldKeys = DesktopCloneSupport.comparedFieldKeys(targetSnapshot.capabilities, templateSettings),
                     )
-                    updateClockPhaseWarning(syncResult?.finalAttempt?.phaseErrorMillis ?: clockSample?.second?.phaseErrorMillis)
+                    updateClockPhaseWarning(clockReadback.phaseErrorMillis)
                     updateCloneTemplateLabel(
                         cloneTemplateAttachedDeviceStateMessage(),
                         Color(0x9A, 0x67, 0x11),
                     )
                     showConnectionIndicator(
                         ConnectionIndicatorState.CONNECTED,
-                        if (syncResult?.succeeded == false) {
-                            "Clone completed on ${currentConnectedPortPath.orEmpty()}, but device time sync needs attention."
+                        if (!clockReadback.alignmentVerified) {
+                            clockReadback.cloneStatus
                         } else if (writePlan.changes.isEmpty()) {
                             "Clone succeeded. Timed Event Settings already matched ${currentConnectedPortPath.orEmpty()}."
                         } else {
                             "Clone succeeded on ${currentConnectedPortPath.orEmpty()}."
                         },
                     )
-                    setStatus(
-                        if (syncResult?.succeeded == false) {
-                            "Clone completed, but device time sync needs attention."
-                        } else {
-                            "Clone succeeded."
-                        },
-                    )
+                    setStatus(clockReadback.cloneStatus)
                 }
                 return@runInBackground
             }
 
             setBusyProgress(20, 100, "Starting firmware clone")
+            DeviceSessionController.verifyCloneTarget(transport, selectedSnapshot, targetSnapshot, requireNotNull(currentConnectedPortPath))
             val firmwareCloneResult = FirmwareCloneSession.cloneFromTemplate(
                 transport = transport,
                 templateSettings = validated,
@@ -4469,9 +4493,10 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             if (firmwareCloneResult.succeeded) {
                 setBusyProgress(70, 100, "Refreshing cloned settings")
                 val refreshed = DeviceSessionController.refreshFromDevice(
-                    targetRefresh.state,
+                    DeviceSessionWorkflow.connected(),
                     transport,
                     startEditing = true,
+                    setDefaultEventIfMissing = false,
                     progress = { completed, total ->
                         setBusyProgressRange(70, 92, completed, total, commandProgressLabel(completed, total))
                     },
@@ -4480,36 +4505,49 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 setBusyProgress(94, 100, "Checking device time")
                 val clockSample = postLoadClockSample(transport, refreshed.state.snapshot)
                 val refreshedWithClock = mergeLoadResults(refreshed, clockSample?.first)
+                val verifiedReadback = requireNotNull(refreshedWithClock.state.snapshot)
+                val portPath = requireNotNull(currentConnectedPortPath)
+                // A replacement after MAS ACK must not supply readback for the original target.
+                val adjustClock = clockSample?.second?.phaseErrorMillis?.let(::hasClockPhaseWarning) == true
+                DeviceSessionController.verifyCloneTarget(transport, selectedSnapshot, verifiedReadback, portPath, beforeWrite = adjustClock)
                 val syncResult =
-                    if (clockSample?.second?.phaseErrorMillis?.let(::hasClockPhaseWarning) == true) {
+                    if (adjustClock) {
                         performAlignedTimeSync(
                             transport = transport,
                             state = refreshedWithClock.state,
-                            snapshot = requireNotNull(refreshedWithClock.state.snapshot),
+                            snapshot = verifiedReadback,
                         )
                     } else {
                         null
                     }
+                val lastSyncAttempt = syncResult?.attempts?.lastOrNull()
                 val finalRefresh =
-                    syncResult?.let { sync ->
+                    lastSyncAttempt?.let { attempt ->
                         mergeLoadResults(
                             refreshedWithClock,
                             DeviceLoadResult(
-                                state = sync.finalAttempt.state,
+                                state = attempt.state,
                                 commandsSent = emptyList(),
                                 linesReceived = emptyList(),
-                                traceEntries = buildSyncTraceEntries(sync),
+                                traceEntries = buildSyncTraceEntries(requireNotNull(syncResult)),
                             ),
                         )
                     } ?: refreshedWithClock
+                val clockReadback = CloneClockReadback.from(
+                    timeWasWritten = true,
+                    lines = lastSyncAttempt?.let { it.submitResult.readbackLinesReceived + it.verificationSamples.flatMap { sample -> sample.responseLines } }
+                        ?: refreshedWithClock.linesReceived,
+                    phaseErrorMillis = if (lastSyncAttempt == null) clockSample?.second?.phaseErrorMillis else lastSyncAttempt.phaseErrorMillis,
+                    fineAdjustmentAttempts = syncResult?.attempts?.size ?: 0,
+                )
                 setBusyProgress(100, 100, "Done")
 
                 currentState = finalRefresh.state
                 loadedSnapshot = finalRefresh.state.snapshot
 
                 SwingUtilities.invokeLater {
-                    if (syncResult != null) {
-                        deviceTimeOffset = Duration.ofMillis(-(syncResult.finalAttempt.phaseErrorMillis ?: 0L))
+                    if (lastSyncAttempt != null) {
+                        deviceTimeOffset = clockReadback.phaseErrorMillis?.let { Duration.ofMillis(-it) }
                         lastDeviceTimeCheckAtMs = System.currentTimeMillis()
                     } else {
                         clockSample?.second?.let(::applyClockDisplayAnchor)
@@ -4526,30 +4564,25 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                         refreshResult = refreshedWithClock,
                         comparedFieldKeys = DesktopCloneSupport.comparedFieldKeys(targetSnapshot.capabilities, templateSettings),
                         checksum = firmwareCloneResult.plan?.checksum,
+                        clockReadback = clockReadback,
                         syncResult = syncResult,
                     )
-                    updateClockPhaseWarning(syncResult?.finalAttempt?.phaseErrorMillis ?: clockSample?.second?.phaseErrorMillis)
+                    updateClockPhaseWarning(clockReadback.phaseErrorMillis)
                     updateCloneTemplateLabel(
                         cloneTemplateAttachedDeviceStateMessage(),
                         Color(0x9A, 0x67, 0x11),
                     )
                     showConnectionIndicator(
                         ConnectionIndicatorState.CONNECTED,
-                        if (syncResult?.succeeded == false) {
-                            "Clone completed on ${currentConnectedPortPath.orEmpty()}, but device time sync needs attention."
+                        if (!clockReadback.alignmentVerified) {
+                            clockReadback.cloneStatus
                         } else if (writePlan.changes.isEmpty()) {
                             "Clone succeeded. Timed Event Settings already matched ${currentConnectedPortPath.orEmpty()}."
                         } else {
                             "Clone succeeded on ${currentConnectedPortPath.orEmpty()}."
                         },
                     )
-                    setStatus(
-                        if (syncResult?.succeeded == false) {
-                            "Clone completed, but device time sync needs attention."
-                        } else {
-                            "Clone succeeded."
-                        },
-                    )
+                    setStatus(clockReadback.cloneStatus)
                 }
                 return@runInBackground
             }
@@ -6998,12 +7031,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     }
 
     private fun cloneTemplateAttachedDeviceStateMessage(): String {
-        val sourceLabel = CloneWorkflowPresentationSupport.deviceLabel(
-            settings = cloneTemplateSettings,
-            deviceUniqueId = cloneTemplateSourceDeviceUniqueId,
-            fallback = "the source device",
-        )
-        return "Clone settings loaded from $sourceLabel. Display shows attached device state."
+        return cloneWorkflowPresentation().templateSummary.orEmpty()
     }
 
     private fun cloneTemplateCloningInProgressMessage(): String {
@@ -7065,6 +7093,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         refreshResult: DeviceLoadResult,
         comparedFieldKeys: List<SettingKey>,
         checksum: Long?,
+        clockReadback: CloneClockReadback,
         syncResult: TimeSyncOperationResult? = null,
     ) {
         val entries = mutableListOf<DesktopLogEntry>()
@@ -7092,12 +7121,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             timestampMs = refreshResult.traceEntries.firstOrNull()?.timestampMs ?: System.currentTimeMillis(),
         )
         entries += traceEntriesToLogEntries(refreshResult.traceEntries, suffix = "(refresh)")
+        entries += clockReadback.summaryLines.map { DesktopLogEntry(it, DesktopLogCategory.APP) }
         syncResult?.let { sync ->
-            entries += DesktopLogEntry(
-                message = "Synchronized device time after clone.",
-                category = DesktopLogCategory.APP,
-                timestampMs = latestTimestamp(refreshResult.traceEntries),
-            )
             entries += buildSyncLogEntries(sync.attempts, sync.latencySamples)
         }
         entries += buildWriteSummaryEntries(
@@ -12509,7 +12534,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     private fun loadPort(
         portPath: String,
         resetConnectedState: Boolean = false,
-        reloadForReview: Boolean = false,
+        replacementIdentity: DeviceIdentityObservation? = null,
     ): LoadedConnection {
         if (
             currentConnectedPortPath == portPath &&
@@ -12523,17 +12548,35 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 } else {
                     requireNotNull(currentState)
                 }
-            val initialRefresh = DeviceSessionController.refreshFromDevice(
-                state = refreshState,
-                setDefaultEventIfMissing = !reloadForReview,
-                transport = requireNotNull(currentTransport),
-                startEditing = true,
-                progress = { completed, total ->
-                    setBusyProgressRange(0, 85, completed, total, commandProgressLabel(completed, total))
-                },
-                afterCommand = ::drainResidualStartupReportAfterVer,
-                suspendArduconTransmissions = loadedSnapshot?.info?.productName.equals("Arducon", ignoreCase = true),
-            )
+            val transport = requireNotNull(currentTransport)
+            val reportProgress = { completed: Int, total: Int ->
+                setBusyProgressRange(0, 85, completed, total, commandProgressLabel(completed, total))
+            }
+            val initialRefresh = if (replacementIdentity == null) {
+                DeviceSessionController.refreshFromDevice(
+                    state = refreshState,
+                    transport = transport,
+                    startEditing = true,
+                    progress = reportProgress,
+                    afterCommand = ::drainResidualStartupReportAfterVer,
+                    suspendArduconTransmissions = loadedSnapshot?.info?.productName.equals("Arducon", ignoreCase = true),
+                )
+            } else {
+                DeviceSessionController.reloadReplacementSettings(
+                    transport = transport,
+                    observed = replacementIdentity,
+                    afterCommand = ::drainResidualStartupReportAfterVer,
+                    progress = reportProgress,
+                ) { attempt, failure ->
+                    SwingUtilities.invokeLater {
+                        appendLog(
+                            "Device Change Reload Attempt",
+                            listOf(DesktopLogEntry("Read attempt $attempt of 2: ${failure.message}", DesktopLogCategory.APP)) +
+                                traceEntriesToLogEntries(failure.traceEntries),
+                        )
+                    }
+                }
+            }
             requireLoadResponses(portPath, initialRefresh)
             setBusyProgress(88, 100, "Checking temperature reset support")
             val temperatureResetProbe = probeTemperatureResetSupport(initialRefresh, requireNotNull(currentTransport))
@@ -12554,7 +12597,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             )
         }
 
-        check(!reloadForReview) {
+        check(replacementIdentity == null) {
             "The connection changed during reload. Connect the transmitter and select Find Device."
         }
         val previousTransport = currentTransport

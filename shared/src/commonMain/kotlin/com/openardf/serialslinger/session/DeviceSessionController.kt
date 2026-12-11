@@ -23,6 +23,11 @@ data class DeviceLoadResult(
     val traceEntries: List<SerialTraceEntry>,
 )
 
+class IncompleteDeviceReloadException(
+    message: String,
+    val traceEntries: List<SerialTraceEntry>,
+) : IllegalStateException(message)
+
 data class DeviceLoadInterventionResult(
     val state: DeviceSessionState,
     val commandsSent: List<String>,
@@ -184,6 +189,85 @@ data class DeviceSubmitResult(
 )
 
 object DeviceSessionController {
+    fun reloadReplacementSettings(
+        transport: DeviceTransport,
+        observed: DeviceIdentityObservation,
+        beforeRead: (() -> DeviceLoadResult?)? = null,
+        onReportReceived: (() -> Unit)? = null,
+        afterCommand: ((String, DeviceSessionState, DeviceTransport) -> DeviceLoadInterventionResult?)? = null,
+        progress: ((completed: Int, total: Int) -> Unit)? = null,
+        onIncompleteRead: (attempt: Int, IncompleteDeviceReloadException) -> Unit,
+    ): DeviceLoadResult {
+        fun readVerifiedSettings(): DeviceLoadResult {
+            // Start from an empty snapshot. A same-port replacement must never inherit the
+            // previous transmitter's schedule or default an unconfigured event to Classic.
+            val warmup = beforeRead?.invoke()
+            val refreshed = refreshFromDevice(
+                state = warmup?.state ?: DeviceSessionWorkflow.connected(),
+                transport = transport,
+                startEditing = true,
+                progress = progress,
+                onReportReceived = onReportReceived,
+                afterCommand = afterCommand,
+                setDefaultEventIfMissing = false,
+            )
+            val info = refreshed.state.snapshot?.info?.deviceIdentityObservation()
+            if (info?.recognizedInfoResponse == true) {
+                check(info == observed) { "The attached transmitter changed again. Reload device data to review its settings." }
+            }
+            val hasSettings = refreshed.linesReceived.any {
+                val report = SignalSlingerProtocolCodec.parseReportLine(it)
+                report?.settingsPatch != null || report?.deviceStatusPatch != null
+            }
+            if (info?.recognizedInfoResponse != true || !hasSettings) {
+                throw IncompleteDeviceReloadException("No verified settings response was received.", warmup?.traceEntries.orEmpty() + refreshed.traceEntries)
+            }
+            return refreshed.copy(
+                commandsSent = warmup?.commandsSent.orEmpty() + refreshed.commandsSent,
+                linesReceived = warmup?.linesReceived.orEmpty() + refreshed.linesReceived,
+                traceEntries = warmup?.traceEntries.orEmpty() + refreshed.traceEntries,
+            )
+        }
+
+        // A swap may be detected before a complete read is possible. Only retry incomplete
+        // reads, and never turn this automatic recovery into a settings submission.
+        try {
+            return readVerifiedSettings()
+        } catch (failure: IncompleteDeviceReloadException) {
+            onIncompleteRead(1, failure)
+            platformSleep(DEVICE_IDENTITY_PROBE_RETRY_SETTLE_MS)
+        }
+        try {
+            return readVerifiedSettings()
+        } catch (failure: IncompleteDeviceReloadException) {
+            onIncompleteRead(2, failure)
+            throw failure
+        }
+    }
+
+    fun verifyCloneTarget(
+        transport: DeviceTransport,
+        expected: DeviceSnapshot,
+        refreshed: DeviceSnapshot,
+        port: String,
+        beforeWrite: Boolean = true,
+    ) {
+        // Recheck after the settings read and before GO 0 or MAS P. The target is the
+        // unit selected by the operator's click, even if the USB adapter stayed connected.
+        check(expected.info.productName.equals("SignalSlinger", ignoreCase = true)) {
+            "The attached device type changed. Reload its settings, then select Clone again."
+        }
+        val expectedIdentity = expected.info.deviceIdentityObservation()
+        val refreshMatches = refreshed.info.deviceIdentityObservation() == expectedIdentity
+        if (!beforeWrite && refreshMatches) return
+
+        withVerifiedDevice(transport, expectedIdentity, port, eventChange = false) {
+            check(refreshMatches) {
+                "Clone target settings could not be verified. Reload the attached device, then select Clone again."
+            }
+        }
+    }
+
     fun <T> withVerifiedDevice(
         transport: DeviceTransport,
         expected: DeviceIdentityObservation,

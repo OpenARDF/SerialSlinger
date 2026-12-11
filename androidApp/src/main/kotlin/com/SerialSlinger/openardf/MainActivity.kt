@@ -210,7 +210,6 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     private var displayedScheduleSnapshot: com.openardf.serialslinger.model.DeviceSnapshot? = null
     private var displayedTimedEventSettings: DeviceSettings? = null
     private var displayedTimedEventDaysRemaining: Int? = null
-    private var displayedTimedEventUsesCloneTemplate: Boolean = false
     private var scheduleDerivedDataPending: Boolean = false
     private var headerStatusMessageView: TextView? = null
     private var statusPopupWindow: PopupWindow? = null
@@ -540,6 +539,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         val permittedSupportedDevices = supportedDevices.filter { it.hasPermission }
         val uiState = AndroidSessionController.snapshotUiState()
         val loadedDeviceName = uiState.latestLoadedDeviceName
+        if (uiState.replacementReloadInProgress || (!forceReload && uiState.replacementReloadNeedsReview)) {
+            autoDetectSearchingForHeader = false
+            return
+        }
 
         if (loadedDeviceName != null && usbDevices.none { it.deviceName == loadedDeviceName }) {
             AndroidSessionController.clearLoadedSession("Device disconnected.")
@@ -753,14 +756,14 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
 
     private fun renderContent() {
         val uiState = AndroidSessionController.snapshotUiState()
-        val actualSessionViewState = uiState.sessionViewState
-        if (actualSessionViewState != null && previewModeEnabled) {
+        val actualSessionViewState = uiState.sessionViewState.takeUnless { uiState.replacementReloadInProgress }
+        if (uiState.sessionViewState != null && previewModeEnabled) {
             previewModeEnabled = false
             previewSessionViewState = null
             resetPreviewUnlockSequence()
         }
-        val previewModeActive = actualSessionViewState == null && previewModeEnabled
-        val disconnectedLocked = actualSessionViewState == null && !previewModeEnabled
+        val previewModeActive = actualSessionViewState == null && previewModeEnabled && !uiState.replacementReloadInProgress
+        val disconnectedLocked = actualSessionViewState == null && !previewModeActive
         val sessionViewState =
             actualSessionViewState ?: if (previewModeActive) {
                 ensurePreviewSessionViewState()
@@ -777,7 +780,6 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         displayedScheduleSnapshot = null
         displayedTimedEventSettings = null
         displayedTimedEventDaysRemaining = null
-        displayedTimedEventUsesCloneTemplate = false
         scheduleDerivedDataPending = uiState.scheduleDerivedDataPending
 
         content.removeAllViews()
@@ -792,20 +794,11 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         if (!disconnectedLocked && loadedStatus?.hardwareFaults?.isNotEmpty() == true) {
             content.addView(hardwareFaultWarningCard(loadedStatus.hardwareFaults))
         }
-        val cloneTemplateSettings =
-            if (previewModeActive) {
-                null
-            } else {
-                uiState.cloneTemplateSettings
-            }
-        val timedEventSettings = cloneTemplateSettings ?: loadedSettings
-        val timedEventDaysRemaining =
-            if (cloneTemplateSettings != null) {
-                uiState.cloneTemplateDaysRemaining
-            } else {
-                loadedStatus?.daysRemaining
-            }
-        val timedEventUnavailable = disconnectedLocked && cloneTemplateSettings == null
+        // The saved clone template is shown in the header. Every field and event status
+        // here belongs to the attached device (or to the local preview when disconnected).
+        val timedEventSettings = loadedSettings
+        val timedEventDaysRemaining = loadedStatus?.daysRemaining
+        val timedEventUnavailable = disconnectedLocked
         val eventTypeEditingSupported = snapshot?.capabilities?.supportsEventTypeEditing != false
         val foxRoleEditingSupported = snapshot?.capabilities?.supportsFoxRoleEditing != false
         val idCodeSpeedEditingSupported = snapshot?.capabilities?.supportsIdCodeSpeedEditing != false
@@ -814,7 +807,6 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         val connectedProductLabel = loadedInfo?.productName?.takeIf { it.isNotBlank() } ?: "Device"
         displayedTimedEventSettings = if (timedEventUnavailable) null else timedEventSettings
         displayedTimedEventDaysRemaining = timedEventDaysRemaining
-        displayedTimedEventUsesCloneTemplate = cloneTemplateSettings != null
         val mainRow = tabletRow()
         val deviceSettingsCard = outlinedCardLayout()
         val timedEventCard = timedEventCardLayout()
@@ -949,21 +941,21 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         val timedPatternSpeedInTimedEvent = EventProfileSupport.patternSpeedBelongsToTimedEventSettings(timedEventSettings.eventType)
         val derivedEventStatus =
             JvmTimeSupport.describeEventStatus(
-                deviceReportedEventEnabled = if (cloneTemplateSettings == null) loadedStatus?.eventEnabled else null,
-                eventStateSummary = if (cloneTemplateSettings == null) loadedStatus?.eventStateSummary else null,
+                deviceReportedEventEnabled = loadedStatus?.eventEnabled,
+                eventStateSummary = loadedStatus?.eventStateSummary,
                 currentTimeCompact = timedEventStatusCurrentTimeCompact(timedEventSettings),
                 startTimeCompact = timedEventSettings.startTimeCompact,
                 finishTimeCompact = timedEventSettings.finishTimeCompact,
-                startsInFallback = if (cloneTemplateSettings == null) loadedStatus?.eventStartsInSummary else null,
+                startsInFallback = loadedStatus?.eventStartsInSummary,
                 daysToRun = timedEventSettings.daysToRun,
-                sessionReport = if (cloneTemplateSettings == null) loadedStatus?.sessionReport else null,
-                sessionHistory = if (cloneTemplateSettings == null) loadedStatus?.sessionHistory.orEmpty() else emptyList(),
+                sessionReport = loadedStatus?.sessionReport,
+                sessionHistory = loadedStatus?.sessionHistory.orEmpty(),
             )
         val durationSummary =
             JvmTimeSupport.describeEventDurationHoursMinutes(
                 timedEventSettings.startTimeCompact,
                 timedEventSettings.finishTimeCompact,
-                if (cloneTemplateSettings == null) loadedStatus?.eventDurationSummary else null,
+                loadedStatus?.eventDurationSummary,
             )
         val durationDiffersFromDefault =
             JvmTimeSupport.eventDurationDiffersFromDefault(
@@ -2760,7 +2752,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         val uiState = AndroidSessionController.snapshotUiState()
         val snapshot = uiState.sessionViewState?.state?.snapshot
-        if (uiState.currentTimeSyncInFlight || snapshot?.capabilities?.supportsScheduling != true) {
+        if (uiState.currentTimeSyncInFlight || uiState.replacementReloadInProgress || snapshot?.capabilities?.supportsScheduling != true) {
             return
         }
         val currentTimeNotSet = snapshot.settings.currentTimeCompact == null
@@ -3143,15 +3135,15 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                 timedEventSettings?.let { settings ->
                     val status = displayedScheduleSnapshot?.status
                     JvmTimeSupport.describeEventStatus(
-                        deviceReportedEventEnabled = if (displayedTimedEventUsesCloneTemplate) null else status?.eventEnabled,
-                        eventStateSummary = if (displayedTimedEventUsesCloneTemplate) null else status?.eventStateSummary,
+                        deviceReportedEventEnabled = status?.eventEnabled,
+                        eventStateSummary = status?.eventStateSummary,
                         currentTimeCompact = timedEventStatusCurrentTimeCompact(settings, systemNow),
                         startTimeCompact = settings.startTimeCompact,
                         finishTimeCompact = settings.finishTimeCompact,
-                        startsInFallback = if (displayedTimedEventUsesCloneTemplate) null else status?.eventStartsInSummary,
+                        startsInFallback = status?.eventStartsInSummary,
                         daysToRun = settings.daysToRun,
-                        sessionReport = if (displayedTimedEventUsesCloneTemplate) null else status?.sessionReport,
-                        sessionHistory = if (displayedTimedEventUsesCloneTemplate) emptyList() else status?.sessionHistory.orEmpty(),
+                        sessionReport = status?.sessionReport,
+                        sessionHistory = status?.sessionHistory.orEmpty(),
                     )
                 }.orEmpty()
             }
@@ -3437,10 +3429,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
 
     private fun headerCard(uiState: AndroidUiState): LinearLayout {
         headerStatusMessageView = null
-        val disconnectedLocked = uiState.sessionViewState == null && !previewModeEnabled
+        val disconnectedLocked = uiState.replacementReloadInProgress || (uiState.sessionViewState == null && !previewModeEnabled)
         val thermalWarningActive = thermalHeaderWarningText != null
         val readingData = uiState.signalSlingerReadInFlight
-        val connectingToDetectedDevice = autoProbeInFlightDeviceName != null
+        val connectingToDetectedDevice = autoProbeInFlightDeviceName != null || uiState.replacementReloadInProgress
         val connectionText =
             thermalHeaderWarningText ?: when {
                 readingData -> "Reading data..."
@@ -3466,7 +3458,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             thermalHeaderWarningDetail ?: when {
                 uiState.sessionViewState == null && previewModeEnabled ->
                     "Preview Mode. Connect a supported device to the USB port for live operation."
-                uiState.sessionViewState == null && !autoDetectSearchingForHeader && !readingData ->
+                uiState.sessionViewState == null && !uiState.statusIsError && !autoDetectSearchingForHeader && !readingData ->
                     "Connect a supported device to the USB port"
                 else ->
                     uiState.statusText
@@ -3540,6 +3532,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                 },
             )
             addView(headerCloneControls(uiState))
+            cloneWorkflowPresentation(uiState).templateSummary?.let { addView(sectionBody(it)) }
             addView(
                 LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -7957,7 +7950,8 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         val snapshot = uiState.sessionViewState?.state?.snapshot
         return CloneWorkflowPresentationSupport.present(
             templateLoaded = uiState.cloneTemplateTimedEventEditsLocked,
-            canLoadTemplate = snapshot?.capabilities?.supportsScheduling == true && !uiState.probeInFlight,
+            canLoadTemplate = snapshot?.capabilities?.supportsScheduling == true &&
+                !uiState.probeInFlight && !uiState.replacementReloadInProgress,
             canClone = uiState.canClone,
             templateSettings = uiState.cloneTemplateSettings,
             templateSourceDeviceUniqueId = uiState.cloneTemplateSourceDeviceUniqueId,
@@ -7984,10 +7978,9 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             )
             addView(
                 weightedButton(presentation.cloneLabel, enabled = presentation.cloneEnabled) {
-                    val currentUiState = AndroidSessionController.snapshotUiState()
                     maybeRunCloneWithClockWarning(
-                        uiState = currentUiState,
-                        requestedDeviceName = currentUiState.latestLoadedDeviceName,
+                        uiState = uiState,
+                        requestedDeviceName = uiState.latestLoadedDeviceName,
                     )
                 }.apply {
                     setBackgroundColor(cloneButtonColor(uiState))
@@ -8034,8 +8027,9 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         uiState: AndroidUiState,
         requestedDeviceName: String?,
     ) {
+        val selectedSnapshot = uiState.sessionViewState?.state?.snapshot ?: return
         if (!uiState.hasClockPhaseWarning) {
-            runCloneWithStatusModal(requestedDeviceName)
+            runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
             return
         }
 
@@ -8064,7 +8058,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                 text = getString(R.string.clone_continue)
                                 setOnClickListener {
                                     dialog.dismiss()
-                                    runCloneWithStatusModal(requestedDeviceName)
+                                    runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
                                 }
                             },
                             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
@@ -8079,9 +8073,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                     AndroidSessionController.runCurrentTimeSystemSync(
                                         context = applicationContext,
                                         requestedDeviceName = requestedDeviceName,
+                                        selectedSnapshot = selectedSnapshot,
                                     ) { result ->
                                         if (result.isSuccess) {
-                                            runCloneWithStatusModal(requestedDeviceName)
+                                            runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
                                         }
                                     }
                                 }
@@ -8117,8 +8112,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         dialog.showLogged("Device Time Warning")
     }
 
-    private fun runCloneWithStatusModal(requestedDeviceName: String?) {
-        AndroidSessionController.lockCloneTemplateTimedEventEdits()
+    private fun runCloneWithStatusModal(requestedDeviceName: String?, selectedSnapshot: DeviceSnapshot) {
         val padding = (20 * resources.displayMetrics.density).toInt()
         val spacing = (12 * resources.displayMetrics.density).toInt()
         var userDismissed = false
@@ -8158,6 +8152,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         dialog.showLogged("Clone In Progress")
 
         AndroidSessionController.runCloneTimedEventSettings(
+            selectedSnapshot = selectedSnapshot,
             context = applicationContext,
             requestedDeviceName = requestedDeviceName,
         ) { result ->

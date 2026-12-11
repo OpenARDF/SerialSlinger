@@ -31,6 +31,7 @@ import com.openardf.serialslinger.model.FIRMWARE_SETTINGS_REBOOT_VERIFICATION_AT
 import com.openardf.serialslinger.model.JvmTimeSupport
 import com.openardf.serialslinger.model.ClockPhaseSample
 import com.openardf.serialslinger.model.CloneTemplateEligibility
+import com.openardf.serialslinger.model.CloneClockReadback
 import com.openardf.serialslinger.model.CloneDeviceIdentitySupport
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
 import com.openardf.serialslinger.model.SchedulePresentation
@@ -53,6 +54,7 @@ import com.openardf.serialslinger.session.DeviceSessionState
 import com.openardf.serialslinger.session.DeviceSessionWorkflow
 import com.openardf.serialslinger.session.DeviceSubmitResult
 import com.openardf.serialslinger.session.FirmwareCloneSession
+import com.openardf.serialslinger.session.IncompleteDeviceReloadException
 import com.openardf.serialslinger.session.RunningEventReadSupport
 import com.openardf.serialslinger.session.SerialTraceDirection
 import com.openardf.serialslinger.session.SerialTraceEntry
@@ -115,6 +117,8 @@ data class AndroidUiState(
     val timeWorkflowNotice: String?,
     val scheduleDerivedDataPending: Boolean,
     val probeInFlight: Boolean,
+    val replacementReloadInProgress: Boolean,
+    val replacementReloadNeedsReview: Boolean,
     val signalSlingerReadInFlight: Boolean,
     val firmwareUpdateProgress: AndroidFirmwareUpdateProgress?,
     val currentTimeSyncInFlight: Boolean,
@@ -208,10 +212,8 @@ data class CloneSubmitResult(
     val writeResponseLineCount: Int,
     val refreshCommandCount: Int,
     val refreshResponseLineCount: Int,
-    val syncAttemptCount: Int,
-    val syncSucceeded: Boolean,
+    val clockReadback: CloneClockReadback,
     val traceEntries: List<SerialTraceEntry>,
-    val clockPhaseErrorMillis: Long? = null,
     val clockReferenceTime: LocalDateTime? = null,
     val possibleNewDeviceReasons: List<String> = emptyList(),
 )
@@ -226,6 +228,7 @@ private data class ClonePreflight(
     val templateSettings: DeviceSettings?,
     val templateSourceDeviceUniqueId: String?,
     val target: AndroidConnectionTarget?,
+    val busy: Boolean,
 )
 
 private data class ProbeStart(
@@ -328,6 +331,8 @@ object AndroidSessionController {
     private var temperatureLoggingThread: Thread? = null
     private var connectedDeviceIdentityProbeInFlight: Boolean = false
     private var connectedDeviceIdentityReloadInProgress: Boolean = false
+    private var replacementReloadNeedsReview: Boolean = false
+    private var cloneInFlight: Boolean = false
     private val transportLock = Any()
 
     fun initialize(context: Context) {
@@ -386,6 +391,8 @@ object AndroidSessionController {
                 timeWorkflowNotice = timeWorkflowNotice,
                 scheduleDerivedDataPending = scheduleDerivedDataPending,
                 probeInFlight = probeInFlight,
+                replacementReloadInProgress = connectedDeviceIdentityReloadInProgress,
+                replacementReloadNeedsReview = replacementReloadNeedsReview,
                 signalSlingerReadInFlight = signalSlingerReadInFlight,
                 firmwareUpdateProgress = firmwareUpdateProgress,
                 currentTimeSyncInFlight = currentTimeSyncInFlight,
@@ -402,13 +409,6 @@ object AndroidSessionController {
         synchronized(this) {
             statusText = text
             statusIsError = isError
-        }
-        notifyListeners()
-    }
-
-    fun lockCloneTemplateTimedEventEdits() {
-        synchronized(this) {
-            cloneTemplateTimedEventEditsLocked = true
         }
         notifyListeners()
     }
@@ -502,6 +502,7 @@ object AndroidSessionController {
             latestSessionViewState = null
             latestLoadedTarget = null
             latestLoadedDeviceName = null
+            replacementReloadNeedsReview = false
             pendingBootloaderVersion = null
             applySnapshotDrafts(null)
             deviceTimeOffset = null
@@ -523,6 +524,7 @@ object AndroidSessionController {
                 if (
                     connectedDeviceIdentityProbeInFlight ||
                     connectedDeviceIdentityReloadInProgress ||
+                    cloneInFlight ||
                     probeInFlight ||
                     signalSlingerReadInFlight ||
                     firmwareUpdateProgress != null
@@ -588,6 +590,7 @@ object AndroidSessionController {
     }
 
     fun runCloneTimedEventSettings(
+        selectedSnapshot: DeviceSnapshot?,
         context: Context,
         requestedDeviceName: String? = null,
         requestedTarget: AndroidConnectionTarget? = null,
@@ -604,9 +607,10 @@ object AndroidSessionController {
                         requestedTarget = requestedTarget,
                         requestedDeviceName = requestedDeviceName,
                     ),
+                    busy = probeInFlight || connectedDeviceIdentityReloadInProgress || cloneInFlight,
                 )
             }
-        val preflightError = clonePreflightError(context, clonePreflight)
+        val preflightError = clonePreflightError(context, clonePreflight, selectedSnapshot)
         if (preflightError != null) {
             synchronized(this) {
                 latestSubmitSummary = "Clone failed.\n${preflightError.message}"
@@ -619,6 +623,8 @@ object AndroidSessionController {
             return
         }
         val sessionState = requireNotNull(clonePreflight.sessionState)
+        val expectedSnapshot = requireNotNull(selectedSnapshot)
+        val cloneTarget = requireNotNull(clonePreflight.target)
         val templateSettings = requireNotNull(clonePreflight.templateSettings)
         val templateSourceDeviceUniqueId = clonePreflight.templateSourceDeviceUniqueId
 
@@ -627,6 +633,7 @@ object AndroidSessionController {
             statusText = "Submitting Clone to attached device..."
             statusIsError = false
             markScheduleDerivedDataPendingLocked()
+            cloneInFlight = true
         }
         notifyListeners()
 
@@ -636,8 +643,8 @@ object AndroidSessionController {
             val sourceIsArducon = sessionState.snapshot?.info?.productName.equals("Arducon", ignoreCase = true)
             val result = runWithResolvedTransport(
                 context = context,
-                requestedDeviceName = requestedDeviceName,
-                requestedTarget = requestedTarget,
+                requestedDeviceName = null,
+                requestedTarget = cloneTarget,
                 allowUsbAutoDetect = false,
                 missingMessage = "Device is no longer connected.",
                 operationSnapshot = null,
@@ -646,11 +653,12 @@ object AndroidSessionController {
                 val targetIsArduconTransport =
                     (target as? AndroidConnectionTarget.Usb)?.baudRate == arduconAppBaudRate
                 val targetRefresh = DeviceSessionController.refreshFromDevice(
-                    sessionState,
+                    if (sourceIsArducon) sessionState else DeviceSessionWorkflow.connected(),
                     transport,
                     startEditing = true,
                     suspendArduconTransmissions = sourceIsArducon || targetIsArduconTransport,
                     resumeArduconTransmissions = false,
+                    setDefaultEventIfMissing = false,
                 )
                 cloneFailureTraceEntries = targetRefresh.traceEntries
                 val targetSnapshot = requireNotNull(targetRefresh.state.snapshot)
@@ -672,7 +680,7 @@ object AndroidSessionController {
                     )
                 val editable = buildCloneEditableSettings(targetSnapshot.settings, templateSettings, targetSnapshot.capabilities)
                 val validated = editable.toValidatedDeviceSettings()
-                if (targetIsArducon) {
+                if (targetIsArducon && sourceIsArducon) {
                     val submitResult = DeviceSessionController.submitEdits(
                         targetRefresh.state,
                         editable,
@@ -698,8 +706,9 @@ object AndroidSessionController {
                         } else {
                             null
                         }
-                    val finalState = syncResult?.finalAttempt?.state ?: finalRefresh.state
-                    val finalPhaseErrorMillis = syncResult?.finalAttempt?.phaseErrorMillis ?: clockAnchor?.phaseErrorMillis
+                    val lastSyncAttempt = syncResult?.attempts?.lastOrNull()
+                    val finalState = lastSyncAttempt?.state ?: finalRefresh.state
+                    val finalPhaseErrorMillis = if (lastSyncAttempt == null) clockAnchor?.phaseErrorMillis else lastSyncAttempt.phaseErrorMillis
                     val syncTraceEntries = syncResult?.let(::buildSyncTraceEntries).orEmpty()
                     val resume = DeviceSessionController.resumeArduconClockControlledEvent(finalState, transport)
                     return@runWithResolvedTransport CloneSubmitResult(
@@ -709,8 +718,14 @@ object AndroidSessionController {
                         writeResponseLineCount = submitResult.linesReceived.size + submitResult.readbackLinesReceived.size,
                         refreshCommandCount = refreshed.commandsSent.size + (clockSample?.first?.commandsSent?.size ?: 0) + resume.commandsSent.size,
                         refreshResponseLineCount = refreshed.linesReceived.size + (clockSample?.first?.linesReceived?.size ?: 0) + resume.linesReceived.size,
-                        syncAttemptCount = syncResult?.attempts?.size ?: 0,
-                        syncSucceeded = syncResult?.succeeded ?: true,
+                        clockReadback = CloneClockReadback.from(
+                            timeWasWritten = false,
+                            lines = lastSyncAttempt?.let { attempt ->
+                                attempt.submitResult.readbackLinesReceived + attempt.verificationSamples.flatMap { it.responseLines }
+                            } ?: (refreshed.linesReceived + clockSample?.first?.linesReceived.orEmpty()),
+                            phaseErrorMillis = finalPhaseErrorMillis,
+                            fineAdjustmentAttempts = syncResult?.attempts?.size ?: 0,
+                        ),
                         traceEntries =
                             buildList {
                                 addAll(targetRefresh.traceEntries)
@@ -721,11 +736,12 @@ object AndroidSessionController {
                                 addAll(syncTraceEntries)
                                 addAll(resume.traceEntries)
                             },
-                        clockPhaseErrorMillis = finalPhaseErrorMillis,
                         clockReferenceTime = clockAnchor?.referenceTime,
                         possibleNewDeviceReasons = possibleNewDeviceReasons,
                     )
                 }
+                // Firmware suppresses INF inside an active MAS transaction, including its protocol retries.
+                DeviceSessionController.verifyCloneTarget(transport, expectedSnapshot, targetSnapshot, target.label)
                 val firmwareCloneResult =
                     FirmwareCloneSession.cloneFromTemplate(
                         transport = transport,
@@ -739,7 +755,9 @@ object AndroidSessionController {
                     )
                 cloneFailureTraceEntries = targetRefresh.traceEntries + firmwareCloneResult.traceEntries
                 if (firmwareCloneResult.succeeded) {
-                    val refreshed = DeviceSessionController.refreshFromDevice(targetRefresh.state, transport, startEditing = true)
+                    val refreshed = DeviceSessionController.refreshFromDevice(
+                        DeviceSessionWorkflow.connected(), transport, startEditing = true, setDefaultEventIfMissing = false,
+                    )
                     cloneFailureTraceEntries = cloneFailureTraceEntries + refreshed.traceEntries
                     require(hasSignalSlingerReportLine(refreshed.linesReceived)) {
                         "The attached device did not respond during clone verification. Check the configuration cable and try again."
@@ -747,18 +765,24 @@ object AndroidSessionController {
                     val clockSample = postLoadClockSample(transport, refreshed)
                     val finalRefresh = clockSample?.first ?: refreshed
                     val clockAnchor = clockSample?.second
+                    val verifiedReadback = requireNotNull(finalRefresh.state.snapshot)
+                    // A swap after MAS ACK cannot verify the original target or authorize a clock write.
+                    val adjustClock = clockAnchor?.phaseErrorMillis?.let { abs(it) > CLOCK_PHASE_WARNING_THRESHOLD_MILLIS } == true
+                    DeviceSessionController.verifyCloneTarget(transport, expectedSnapshot, verifiedReadback, target.label, beforeWrite = adjustClock)
                     val syncResult =
-                        if (clockAnchor?.phaseErrorMillis?.let { abs(it) > CLOCK_PHASE_WARNING_THRESHOLD_MILLIS } == true) {
+                        if (adjustClock) {
                             performAlignedTimeSync(
                                 transport = transport,
                                 state = finalRefresh.state,
-                                snapshot = requireNotNull(finalRefresh.state.snapshot),
+                                snapshot = verifiedReadback,
                             )
                         } else {
                             null
                         }
-                    val finalState = syncResult?.finalAttempt?.state ?: finalRefresh.state
-                    val finalPhaseErrorMillis = syncResult?.finalAttempt?.phaseErrorMillis ?: clockAnchor?.phaseErrorMillis
+                    // The last write determines the actual clock even if an earlier attempt measured better.
+                    val lastSyncAttempt = syncResult?.attempts?.lastOrNull()
+                    val finalState = lastSyncAttempt?.state ?: finalRefresh.state
+                    val finalPhaseErrorMillis = if (lastSyncAttempt == null) clockAnchor?.phaseErrorMillis else lastSyncAttempt.phaseErrorMillis
                     val syncTraceEntries = syncResult?.let(::buildSyncTraceEntries).orEmpty()
                     CloneSubmitResult(
                         state = finalState,
@@ -768,8 +792,14 @@ object AndroidSessionController {
                         writeResponseLineCount = firmwareCloneResult.linesReceived.size,
                         refreshCommandCount = refreshed.commandsSent.size + (clockSample?.first?.commandsSent?.size ?: 0),
                         refreshResponseLineCount = refreshed.linesReceived.size + (clockSample?.first?.linesReceived?.size ?: 0),
-                        syncAttemptCount = syncResult?.attempts?.size ?: 0,
-                        syncSucceeded = syncResult?.succeeded ?: true,
+                        clockReadback = CloneClockReadback.from(
+                            timeWasWritten = true,
+                            lines = lastSyncAttempt?.let { attempt ->
+                                attempt.submitResult.readbackLinesReceived + attempt.verificationSamples.flatMap { it.responseLines }
+                            } ?: (refreshed.linesReceived + clockSample?.first?.linesReceived.orEmpty()),
+                            phaseErrorMillis = finalPhaseErrorMillis,
+                            fineAdjustmentAttempts = syncResult?.attempts?.size ?: 0,
+                        ),
                         traceEntries =
                             buildList {
                                 addAll(targetRefresh.traceEntries)
@@ -778,7 +808,6 @@ object AndroidSessionController {
                                 clockSample?.first?.let { addAll(it.traceEntries) }
                                 addAll(syncTraceEntries)
                             },
-                        clockPhaseErrorMillis = finalPhaseErrorMillis,
                         clockReferenceTime = clockAnchor?.referenceTime,
                         possibleNewDeviceReasons = possibleNewDeviceReasons,
                     )
@@ -788,21 +817,24 @@ object AndroidSessionController {
             }
 
             synchronized(this) {
+                cloneInFlight = false
                 if (result.isSuccess) {
                     val cloneResult = result.getOrThrow()
+                    cloneTemplateTimedEventEditsLocked = true
                     latestSessionViewState = AndroidSessionViewState(
                         state = cloneResult.state,
                         traceEntries = cloneResult.traceEntries,
                     )
                     resolvedTarget?.let(::rememberLoadedTargetLocked)
+                    val phaseError = cloneResult.clockReadback.phaseErrorMillis
                     applySnapshotDrafts(
                         cloneResult.state.snapshot,
-                        refreshClockDisplayAnchor = cloneResult.clockPhaseErrorMillis == null,
+                        refreshClockDisplayAnchor = phaseError == null,
                     )
-                    if (cloneResult.clockPhaseErrorMillis != null || cloneResult.clockReferenceTime != null) {
+                    if (phaseError != null || cloneResult.clockReferenceTime != null) {
                         applyClockDisplayAnchor(
                             currentTimeCompact = cloneResult.state.snapshot?.settings?.currentTimeCompact,
-                            phaseErrorMillis = cloneResult.clockPhaseErrorMillis,
+                            phaseErrorMillis = phaseError,
                             referenceTime = cloneResult.clockReferenceTime ?: LocalDateTime.now(),
                         )
                     }
@@ -810,13 +842,8 @@ object AndroidSessionController {
                     clearScheduleDerivedDataPendingLocked()
                     latestSubmitSummary = renderCloneSubmitSummary(cloneResult)
                     latestProbeSummary = "Latest load remains available above. Clone completed."
-                    statusText =
-                        if (cloneResult.syncSucceeded) {
-                            "Clone succeeded."
-                        } else {
-                            "Clone completed, but time sync needs attention."
-                        }
-                    statusIsError = !cloneResult.syncSucceeded
+                    statusText = cloneResult.clockReadback.cloneStatus
+                    statusIsError = !cloneResult.clockReadback.alignmentVerified
                 } else {
                     latestSubmitSummary = buildString {
                         appendLine("Clone failed.")
@@ -935,7 +962,7 @@ object AndroidSessionController {
     }
 
     private fun canCloneLocked(): Boolean {
-        if (probeInFlight) {
+        if (probeInFlight || connectedDeviceIdentityReloadInProgress || replacementReloadNeedsReview || cloneInFlight) {
             return false
         }
         val snapshot = latestSessionViewState?.state?.snapshot ?: return false
@@ -956,9 +983,16 @@ object AndroidSessionController {
     private fun clonePreflightError(
         context: Context,
         preflight: ClonePreflight,
+        selectedSnapshot: DeviceSnapshot?,
     ): IllegalStateException? {
+        if (preflight.busy) {
+            return IllegalStateException("Wait for the current operation to finish, then select Clone again.")
+        }
         val snapshot = preflight.sessionState?.snapshot
             ?: return IllegalStateException("Load the source SignalSlinger before using Clone.")
+        if (selectedSnapshot == null || snapshot.info.deviceIdentityObservation() != selectedSnapshot.info.deviceIdentityObservation()) {
+            return IllegalStateException("The attached device changed. Review its settings, then select Clone again.")
+        }
         val template = preflight.templateSettings
             ?: return IllegalStateException("Load the source SignalSlinger before using Clone.")
         if (!snapshot.capabilities.supportsScheduling) {
@@ -1146,6 +1180,33 @@ object AndroidSessionController {
                 afterCommand = afterCommand,
             )
 
+        val warmupResult = readUsbStartupReport(usbTransport)
+        onReportReceived?.invoke()
+        val fullLoad = DeviceSessionController.refreshFromDevice(
+            state = warmupResult.state,
+            transport = usbTransport,
+            startEditing = true,
+            onReportReceived = onReportReceived,
+            setDefaultEventIfMissing = setDefaultEventIfMissing,
+            afterCommand = afterCommand,
+        )
+        val loadedResult = mergeLoadResults(warmupResult, fullLoad)
+        if (usbTransport.baudRate != arduconAppBaudRate) {
+            return loadedResult
+        }
+        val resume = DeviceSessionController.resumeArduconClockControlledEvent(loadedResult.state, usbTransport)
+        return mergeLoadResults(
+            loadedResult,
+            DeviceLoadResult(
+                state = resume.state,
+                commandsSent = resume.commandsSent,
+                linesReceived = resume.linesReceived,
+                traceEntries = resume.traceEntries,
+            ),
+        )
+    }
+
+    private fun readUsbStartupReport(usbTransport: AndroidUsbTransport): DeviceLoadResult {
         usbTransport.connect()
         val warmupCommands = mutableListOf<String>()
         val warmupLines = mutableListOf<String>()
@@ -1197,48 +1258,24 @@ object AndroidSessionController {
                 }
             }
         }
-        require(hasSignalSlingerReportLine(warmupLines)) {
-            "No supported device response was received."
+        if (!hasSignalSlingerReportLine(warmupLines)) {
+            throw IncompleteDeviceReloadException("No supported device response was received.", warmupTraceEntries)
         }
-        onReportReceived?.invoke()
-
         val warmupState =
             DeviceSessionWorkflow.ingestReportLines(
                 DeviceSessionWorkflow.connected(DeviceSettings.empty()),
                 warmupLines,
             )
-        val warmupResult = DeviceLoadResult(
-            state = warmupState,
-            commandsSent = warmupCommands,
-            linesReceived = warmupLines,
-            traceEntries = warmupTraceEntries,
-        )
         logAppEvent(
             title = "startup-warmup",
             lines = listOf("Received ${warmupLines.size} startup line(s) after warmup command(s) ${warmupCommands.joinToString(", ")} before full load."),
         )
 
-        val fullLoad = DeviceSessionController.refreshFromDevice(
+        return DeviceLoadResult(
             state = warmupState,
-            transport = usbTransport,
-            startEditing = true,
-            onReportReceived = onReportReceived,
-            setDefaultEventIfMissing = setDefaultEventIfMissing,
-            afterCommand = afterCommand,
-        )
-        val loadedResult = mergeLoadResults(warmupResult, fullLoad)
-        if (usbTransport.baudRate != arduconAppBaudRate) {
-            return loadedResult
-        }
-        val resume = DeviceSessionController.resumeArduconClockControlledEvent(loadedResult.state, usbTransport)
-        return mergeLoadResults(
-            loadedResult,
-            DeviceLoadResult(
-                state = resume.state,
-                commandsSent = resume.commandsSent,
-                linesReceived = resume.linesReceived,
-                traceEntries = resume.traceEntries,
-            ),
+            commandsSent = warmupCommands,
+            linesReceived = warmupLines,
+            traceEntries = warmupTraceEntries,
         )
     }
 
@@ -1346,7 +1383,7 @@ object AndroidSessionController {
         requestedTarget: AndroidConnectionTarget? = null,
         requestedTargets: List<AndroidConnectionTarget>? = null,
         source: String = "ui",
-        reloadForReview: Boolean = false,
+        replacementIdentity: DeviceIdentityObservation? = null,
         failureStatusText: String = "No SignalSlinger found.",
         failureStatusIsError: Boolean = true,
         onComplete: ((Result<DeviceLoadResult>) -> Unit)? = null,
@@ -1394,6 +1431,7 @@ object AndroidSessionController {
         notifyListeners()
 
         thread(name = "serialslinger-android-probe") {
+            val reloadForReview = replacementIdentity != null
             var runningEventChoiceMade = false
             var resolvedTarget: AndroidConnectionTarget? = null
             fun attemptProbe(
@@ -1411,16 +1449,38 @@ object AndroidSessionController {
                     operationSnapshot = null,
                 ) { activeTarget, transport ->
                     resolvedTarget = activeTarget
-                    val initialLoad = connectAndLoadAfterUsbStartupWarmup(
+                    val initialLoad = if (replacementIdentity != null) {
+                        DeviceSessionController.reloadReplacementSettings(
+                            transport = transport,
+                            observed = replacementIdentity,
+                            beforeRead = {
+                                (transport as? AndroidUsbTransport)?.let { usb ->
+                                    check(usb.baudRate == signalSlingerAppBaudRate) { "The SignalSlinger serial link changed." }
+                                    readUsbStartupReport(usb)
+                                }
+                            },
+                            onReportReceived = ::markSignalSlingerReadInFlight,
+                            afterCommand = ::drainResidualStartupReportAfterVer,
+                            onIncompleteRead = { attempt, failure ->
+                                emitCommandLog(
+                                    command = "device-change-reload-attempt",
+                                    source = source,
+                                    success = false,
+                                    summary = "Read attempt $attempt of 2: ${failure.message}",
+                                    traceEntries = failure.traceEntries,
+                                    warnOnMissingTimelyReplies = false,
+                                )
+                            },
+                        )
+                    } else connectAndLoadAfterUsbStartupWarmup(
                         transport = transport,
                         onReportReceived = ::markSignalSlingerReadInFlight,
-                        setDefaultEventIfMissing = !reloadForReview,
                         afterCommand = { command, state, activeTransport ->
                             drainResidualStartupReportAfterVer(
                                 command = command,
                                 state = state,
                                 transport = activeTransport,
-                            ) ?: if (!reloadForReview && !runningEventChoiceMade && command.equals("EVT", ignoreCase = true) && activeEventSummary(state) != null) {
+                            ) ?: if (!runningEventChoiceMade && command.equals("EVT", ignoreCase = true) && activeEventSummary(state) != null) {
                                 runningEventChoiceMade = true
                                 pauseRunningEventAfterEvtIfNeeded(
                                     command = command,
@@ -1431,11 +1491,22 @@ object AndroidSessionController {
                             } else null
                         },
                     )
-                    require(hasSignalSlingerReportLine(initialLoad.linesReceived)) {
-                        "No SignalSlinger response was received."
+                    if (!hasSignalSlingerReportLine(initialLoad.linesReceived)) {
+                        throw IncompleteDeviceReloadException("No SignalSlinger response was received.", initialLoad.traceEntries)
                     }
                     val postLoadClockSample = postLoadClockSample(transport, initialLoad)
                     mergeLoadResults(initialLoad, postLoadClockSample?.first) to postLoadClockSample?.second
+                }.onFailure { failure ->
+                    if (!reloadForReview && failure is IncompleteDeviceReloadException) {
+                        emitCommandLog(
+                            command = "startup-read-attempt",
+                            source = source,
+                            success = false,
+                            summary = failure.message.orEmpty(),
+                            traceEntries = failure.traceEntries,
+                            warnOnMissingTimelyReplies = false,
+                        )
+                    }
                 }
 
             val result =
@@ -1531,6 +1602,7 @@ object AndroidSessionController {
                         traceEntries = displayedLoadResult.traceEntries,
                     )
                     resolvedTarget?.let(::rememberLoadedTargetLocked)
+                    replacementReloadNeedsReview = false
                     // Reading a clone target must not silently disarm the explicitly loaded source template.
                     if (cloneTemplateSettings == null) {
                         displayedLoadResult.state.snapshot?.let(::rememberCloneTemplateFrom)
@@ -1556,6 +1628,15 @@ object AndroidSessionController {
                     statusText = "$productName Data Read Successfully"
                     statusIsError = false
                 } else {
+                    if (reloadForReview) {
+                        // The adapter still exists, but the settings belong to the removed unit.
+                        latestSessionViewState = null
+                        latestLoadedTarget = null
+                        latestLoadedDeviceName = null
+                        replacementReloadNeedsReview = true
+                        applySnapshotDrafts(null)
+                        cachedManualWriteDelayMillis = null
+                    }
                     latestProbeSummary = buildString {
                         appendLine(failureStatusText)
                         append(result.exceptionOrNull()?.message ?: "Unknown error")
@@ -3554,10 +3635,20 @@ object AndroidSessionController {
         context: Context,
         requestedDeviceName: String? = null,
         source: String = "ui",
+        selectedSnapshot: DeviceSnapshot? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val sessionState = synchronized(this) { latestSessionViewState?.state }
         val snapshot = sessionState?.snapshot
+        // The Clone warning is modal and the device can change while the operator decides.
+        if (selectedSnapshot != null && (snapshot == null ||
+                snapshot.info.deviceIdentityObservation() != selectedSnapshot.info.deviceIdentityObservation())
+        ) {
+            val error = IllegalStateException("The attached device changed. Review its settings, then select Clone again.")
+            recordStatus(error.message.orEmpty(), isError = true)
+            onComplete?.let { callback -> mainHandler.post { callback(Result.failure(error)) } }
+            return
+        }
         if (sessionState == null || snapshot == null) {
             val error = IllegalStateException("Load a SignalSlinger snapshot before submitting changes.")
             synchronized(this) {
@@ -4813,9 +4904,9 @@ object AndroidSessionController {
             runProbe(
                 context = context.applicationContext,
                 requestedTargets = listOf(target),
-                reloadForReview = true,
+                replacementIdentity = observed,
                 source = "identity-change",
-                failureStatusText = "Settings could not be reloaded. Select Find Device to try again.",
+                failureStatusText = "Settings could not be reloaded. Select Reload Device Data to try again.",
                 failureStatusIsError = true,
             ) { reload ->
                 synchronized(this) {
@@ -4853,7 +4944,12 @@ object AndroidSessionController {
                 val transport = resolvedTransport.transport
                 val value = if (info != null && info.productName.equals("SignalSlinger", ignoreCase = true)) {
                     // Use the snapshot captured by the caller, even if a reload finished while this edit waited.
-                    val loadedTarget = synchronized(this) { latestLoadedTarget }
+                    val loadedTarget = synchronized(this) {
+                        check(!connectedDeviceIdentityReloadInProgress && !replacementReloadNeedsReview) {
+                            "Wait for the attached device to finish loading before making changes."
+                        }
+                        latestLoadedTarget
+                    }
                     check(loadedTarget != null && androidTargetsShareSignalSlingerSerialLink(loadedTarget, target, signalSlingerAppBaudRate)) {
                         "The connection changed. Select Find Device and review the settings before trying again."
                     }
@@ -5307,8 +5403,7 @@ object AndroidSessionController {
             appendLine("Write response lines: ${result.writeResponseLineCount}")
             appendLine("Reload commands sent: ${result.refreshCommandCount}")
             appendLine("Reload response lines: ${result.refreshResponseLineCount}")
-            appendLine("Sync attempts: ${result.syncAttemptCount}")
-            appendLine("Time sync status: ${if (result.syncSucceeded) "ok" else "attention needed"}")
+            result.clockReadback.summaryLines.forEach { appendLine(it) }
             result.possibleNewDeviceReasons.forEach { reason ->
                 appendLine("Possible new device detected due to $reason.")
             }

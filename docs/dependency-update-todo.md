@@ -1,21 +1,17 @@
 # Dependency update follow-up
 
-## jDeploy installer-tool warnings
+## jDeploy launcher dependencies
 
-jDeploy 6.1.7 installs `shelljs` 0.8, which brings the deprecated `glob` 7 and `inflight`
-packages into the installer toolchain. SerialSlinger also pins its bundled launcher dependency to
-`shelljs` 0.8.5 because `shelljs` 0.10 pulls in `braces` 3.0.3 through `fast-glob` and `micromatch`,
-and every available `braces` release is affected by GHSA-vfj7-8cjw-p6xm with no patched release.
-The project overrides nested `brace-expansion` with patched 1.1.21 and requires `npm audit` to
-report zero known vulnerabilities.
+jDeploy 6.1.7 requests ShellJS 0.8, which pulls in vulnerable `glob` 7 and deprecated
+`inflight`. The CLI uses a private ShellJS 0.9.2 override. The bundled launcher uses
+ShellJS 0.10.0 and tar 8.1.7 (Node 22 or later). npm ignores overrides on bundled
+dependencies, so deduplicating the CLI onto the bundled copy makes the tree invalid.
+Both versions provide the `shelljs/global` entry point. The earlier
+[braces advisory](https://github.com/advisories/GHSA-vfj7-8cjw-p6xm) was withdrawn.
 
-This is a narrow waiver for npm's `glob` and `inflight` deprecation notices while they remain
-dependencies of the pinned jDeploy CLI and the security-pinned launcher. Do not force an
-incompatible dependency override that makes the npm tree invalid. Recheck this waiver whenever
-jDeploy, `shelljs`, or `braces` changes and during each release dependency review; return the
-launcher to a maintained `shelljs` release as soon as its dependency chain is patched. The local
-release gate and both hosted build and publication workflows still require
-`npm audit --audit-level=low` to report zero known vulnerabilities.
+Recheck the override when upgrading jDeploy. Require a clean `npm ci`, `npm ls --all`,
+`npm audit --audit-level=low` with zero known vulnerabilities, and installed launcher
+checks. The prior glob and inflight warning waiver is retired.
 
 ## Kotlin metadata configuration advisory
 

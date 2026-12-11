@@ -549,7 +549,9 @@ class AndroidDebugCommandReceiver : BroadcastReceiver() {
                 }
             }
             ACTION_CLONE -> {
+                // Debug automation is also an explicit clone request for the loaded target.
                 AndroidSessionController.runCloneTimedEventSettings(
+                    selectedSnapshot = AndroidSessionController.snapshotUiState().sessionViewState?.state?.snapshot,
                     context = context,
                     requestedDeviceName = intent.getStringExtra(EXTRA_DEVICE_NAME),
                     source = "adb",
@@ -560,6 +562,7 @@ class AndroidDebugCommandReceiver : BroadcastReceiver() {
             ACTION_CLONE_WAIT -> {
                 val pendingResult = goAsync()
                 AndroidSessionController.runCloneTimedEventSettings(
+                    selectedSnapshot = AndroidSessionController.snapshotUiState().sessionViewState?.state?.snapshot,
                     context = context,
                     requestedDeviceName = intent.getStringExtra(EXTRA_DEVICE_NAME),
                     source = "adb",

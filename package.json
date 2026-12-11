@@ -1,6 +1,6 @@
 {
   "name": "serialslinger",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "Desktop configuration tool for SignalSlinger devices.",
   "author": "OpenARDF",
   "homepage": "https://github.com/OpenARDF/SerialSlinger",
@@ -35,12 +35,14 @@
   },
   "dependencies": {
     "node-fetch": "^2.7.0",
-    "shelljs": "0.8.5",
-    "tar": "^7.5.22",
+    "shelljs": "0.10.0",
+    "tar": "8.1.7",
     "yauzl": "^3.3.2"
   },
   "overrides": {
-    "brace-expansion": "1.1.21"
+    "jdeploy": {
+      "shelljs": "0.9.2"
+    }
   },
   "bundledDependencies": [
     "node-fetch",
