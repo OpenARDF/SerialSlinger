@@ -1,0 +1,156 @@
+{
+  "schemaVersion": 3,
+  "release": "v2.1.3",
+  "previousRelease": "v2.1.2",
+  "repository": "OpenARDF/SerialSlinger",
+  "channel": "stable",
+  "version": "2.1.3",
+  "androidVersionCode": 37,
+  "releaseNotesFile": "docs/release-notes/v2.1.3.md",
+  "items": [
+    {
+      "id": "version-aligned",
+      "description": "Confirm the shared desktop/jDeploy version, npm package version, package-lock version, and Android versionName all resolve to the same plain x.y.z release label.",
+      "status": "done",
+      "evidence": "Gradle reports 2.1.3 with an empty test suffix. Android versionName, npm and both package-lock versions match the jDeploy package.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "android-version-code",
+      "description": "Increment androidApp/build.gradle.kts versionCode from the previously deployed Android build.",
+      "status": "done",
+      "evidence": "Android build 37 follows v2.1.2 build 36. The debug APK metadata reports version 2.1.3 and code 37.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "release-preflight",
+      "description": "Run the jDeploy release preflight and record the package version, target tag, workflow target, and desktop bundle verification evidence.",
+      "status": "done",
+      "evidence": "The release gate verified serialslinger@2.1.3 for v2.1.3 on GitHub Releases and the desktop jDeploy bundle. All 557 desktop, 288 shared Android and 17 app unit tests passed.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "android-signing",
+      "description": "Build the release AAB with the Play upload key, verify its JAR signature, and confirm its SHA-256 certificate fingerprint matches the expected upload certificate.",
+      "status": "done",
+      "evidence": "The release AAB passed JAR signature verification and matched the pinned Play upload certificate. Signed bundle SHA-256 abe6675529f40441015833dd0e6ef453bf601086ee3dec21feb5103558d28a5e.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "android-native-compatibility",
+      "description": "Verify 16 KB AAB packaging and ELF alignment, then record the successful hosted Android 15 16 KB emulator run.",
+      "status": "done",
+      "evidence": "Build 37 requests 16 KB packaging and contains no 64-bit native libraries requiring ELF inspection. SerialSlinger 2.1.3 launched and stayed running on the Android 15 emulator with 16,384-byte pages on both the candidate and the merged code. See https://github.com/OpenARDF/SerialSlinger/actions/runs/49197518194/job/151346957971 and https://github.com/OpenARDF/SerialSlinger/actions/runs/49197982699/job/151348481413.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "dependency-audit",
+      "description": "Run the production dependency audit at low severity and record zero known vulnerabilities.",
+      "status": "done",
+      "evidence": "The full npm audit at low severity reported zero known vulnerabilities.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "static-analysis",
+      "description": "Run actionlint, ShellCheck, shfmt check mode, and git diff --check with no unwaived findings.",
+      "status": "done",
+      "evidence": "Release gates passed actionlint, ShellCheck, shfmt, whitespace, 44 workflow tests, release lint with the existing landscape waiver, and secret scanning.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "platform-parity-review",
+      "description": "Review Android, desktop, and shared changes for parity; either carry behavior across platforms or record why a platform-specific difference is intentional.",
+      "status": "done",
+      "evidence": "Android and desktop use shared schedule validation, clock selection, target identity checks, power warnings and firmware readback. Android lifecycle handling and Swing prompts remain platform-specific. Desktop retains Arducon AM tone handling.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "android-instrumentation",
+      "description": "Run the complete Android instrumentation suite on a physical device and record its model, Android version, test count, and result.",
+      "status": "done",
+      "evidence": "Samsung Galaxy Tab A7 Lite SM-T220 running Android 14. The full AndroidJUnitRunner suite passed all 4 tests over wireless ADB. Readback confirmed version 2.1.3 build 37.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "android-regression",
+      "description": "Run the destructive Android attached-SignalSlinger regression with approved target, restored settings, post-test readback, and either same-device clone-protection evidence or an actual clone to a distinct target; otherwise record an explicit waiver with requester.",
+      "status": "done",
+      "evidence": "Charles Scharlau authorized the external-power-disconnected test on a Samsung SM-T220. After fixing a stale clock offset discovered during restoration, all 52 repeat checks passed, including same-unit clone refusal. Readback verified Classic Fox 1, station ID, both speeds, original start and finish, three days with one remaining and the event in progress. All frequencies matched. Final clock error was +0.192 s.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "desktop-regression",
+      "description": "Run the macOS desktop UI regression on a real attached device, or record the explicit hardware-test pass evidence supplied for this release.",
+      "status": "done",
+      "evidence": "Charles Scharlau accepted the connected Mac test of 2.1.2c for this release. He confirmed that setting a start earlier than device time worked on a SignalSlinger. No additional desktop hardware run was requested.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "macos-installed-smoke",
+      "description": "Install the release candidate through jDeploy on macOS and run the isolated installed-package probe through the genuine native launcher.",
+      "status": "done",
+      "evidence": "On macOS ARM64, npm jdeploy prepare, package, install-local, verify-install, local-smoke and pack-preview passed. The installed native launcher reported 2.1.3.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "windows-intel-x64-smoke",
+      "description": "Install and launch the packaged Windows Intel x64 app, or record an explicit skipped-check waiver with requester.",
+      "status": "done",
+      "evidence": "Windows x64 installed and launched candidate 13c7723 at https://github.com/OpenARDF/SerialSlinger/actions/runs/49197079477/job/151345522253.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "windows-arm64-smoke",
+      "description": "Install and launch the packaged Windows ARM64 app, or record an explicit skipped-check waiver with requester.",
+      "status": "done",
+      "evidence": "Windows ARM64 installed and launched candidate 13c7723 at https://github.com/OpenARDF/SerialSlinger/actions/runs/49197079477/job/151345522587. The public installer bootstrap is tested separately.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "linux-intel-x64-smoke",
+      "description": "Install and launch the packaged Linux Intel x64 app, or record an explicit skipped-check waiver with requester.",
+      "status": "done",
+      "evidence": "Linux x64 installed and launched candidate 13c7723 at https://github.com/OpenARDF/SerialSlinger/actions/runs/49197079348/job/151345522309.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "linux-arm64-smoke",
+      "description": "Install and launch the packaged Linux ARM64 app, or record an explicit skipped-check waiver with requester.",
+      "status": "done",
+      "evidence": "Linux ARM64 installed and launched candidate 13c7723 at https://github.com/OpenARDF/SerialSlinger/actions/runs/49197079348/job/151345521672.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "android-release-notes",
+      "description": "Create and validate checked release notes, then provide terse Play Console Android notes from the Android release notes section.",
+      "status": "done",
+      "evidence": "Validated docs/release-notes/v2.1.3.md including the Play text with just release-notes-check.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    },
+    {
+      "id": "merged-to-main",
+      "description": "Squash-merge the verified release candidate pull request into protected main and record the resulting exact source commit and successful required check.",
+      "status": "done",
+      "evidence": "PR #22 was squash-merged at 91250236f06436cd3f775d01722efc0acb0f08ec. Its tree matches candidate 13c7723 exactly. The required Desktop, Android, lint, and release-script gates passed on that commit at https://github.com/OpenARDF/SerialSlinger/actions/runs/49197982719/job/151349291648.",
+      "skipReason": "",
+      "skipRequestedBy": ""
+    }
+  ]
+}
