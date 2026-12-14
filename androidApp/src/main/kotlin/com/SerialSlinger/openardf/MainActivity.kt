@@ -69,6 +69,10 @@ import com.openardf.serialslinger.model.DeviceCapabilities
 import com.openardf.serialslinger.model.ChampionshipSettingsSupport
 import com.openardf.serialslinger.model.CloneWorkflowPresentation
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
+import com.openardf.serialslinger.model.CloneSourceRestore
+import com.openardf.serialslinger.model.SavedCloneSettings
+import com.openardf.serialslinger.model.SavedCloneEditor
+import com.openardf.serialslinger.model.CloneField
 import com.openardf.serialslinger.model.TargetPowerConfirmation
 import com.openardf.serialslinger.model.ConnectionState
 import com.openardf.serialslinger.model.DeviceInfo
@@ -240,6 +244,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     private var lastAutomaticDeviceTimeSyncAtMillis: Long = 0L
     private var powerDialog: AlertDialog? = null
     private var cloneClockDialog: AlertDialog? = null
+    private var savedCloneDialog: AlertDialog? = null
     private var activityResumed = false
     private var declinedClockTarget: Pair<AndroidConnectionTarget?, String?>? = null
     private var lastConnectedDeviceIdentityCheckAtMillis: Long = 0L
@@ -472,6 +477,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     }
 
     override fun onDestroy() {
+        savedCloneDialog?.dismiss()
         dismissStatusPopup()
         dismissFirmwareUpdateDialog()
         AndroidSessionController.setTemperatureLoggingEnabled(applicationContext, enabled = false)
@@ -2814,7 +2820,8 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         if (uiState.currentTimeSyncInFlight || uiState.replacementReloadInProgress || uiState.probeInFlight ||
             uiState.scheduleDerivedDataPending || uiState.firmwareUpdateProgress != null || !snapshot.capabilities.supportsScheduling ||
-            powerDialog != null || cloneClockDialog != null || declinedClockTarget == (uiState.latestLoadedTarget to snapshot.info.deviceUniqueId)
+            powerDialog != null || cloneClockDialog != null || savedCloneDialog != null ||
+            declinedClockTarget == (uiState.latestLoadedTarget to snapshot.info.deviceUniqueId)
         ) return
         val currentTimeNotSet = snapshot.settings.currentTimeCompact == null
         val phaseExcessive =
@@ -3603,6 +3610,8 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                 LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     addView(weightedButton("Settings", enabled = !disconnectedLocked) { showSettingsDialog() })
+                    // The race record remains accessible without a USB device.
+                    addView(weightedButton("Saved Clone") { showSavedCloneSettings() })
                     addView(weightedButton("Tools") { showToolsDialog(uiState) })
                 },
             )
@@ -8050,10 +8059,16 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             )
             addView(
                 weightedButton(presentation.cloneLabel, enabled = presentation.cloneEnabled) {
-                    maybeRunCloneWithClockWarning(
-                        uiState = uiState,
-                        requestedDeviceName = uiState.latestLoadedDeviceName,
-                    )
+                    val selected = uiState.sessionViewState?.state?.snapshot ?: return@weightedButton
+                    val template = uiState.cloneTemplateSettings ?: return@weightedButton
+                    val restore = CloneSourceRestore.forTarget(uiState.cloneTemplateSourceDeviceUniqueId, template, selected.info)
+                    // This callback belongs to one click. Never remember consent on activity recreation.
+                    fun proceed() = maybeRunCloneWithClockWarning(uiState, uiState.latestLoadedDeviceName, restore)
+                    if (restore == null) {
+                        proceed()
+                    } else {
+                        confirmSourceRestore(restore, uiState, ::proceed)
+                    }
                 }.apply {
                     setBackgroundColor(cloneButtonColor(uiState))
                     setTextColor(Color.WHITE)
@@ -8061,6 +8076,28 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                 },
             )
         }
+    }
+
+    private fun confirmSourceRestore(restore: CloneSourceRestore, uiState: AndroidUiState, proceed: () -> Unit) {
+        if (!activityResumed || powerDialog != null) return
+        // Reuse the modal guard to suspend automatic clock writes and cancel on pause.
+        val target = uiState.latestLoadedTarget to uiState.sessionViewState?.state?.snapshot?.info?.deviceUniqueId
+        var approved = false
+        powerDialog = AlertDialog.Builder(this)
+            .setTitle(CloneSourceRestore.title)
+            .setMessage(restore.message)
+            .setNegativeButton(R.string.action_cancel, null)
+            .setPositiveButton(CloneSourceRestore.action) { _, _ -> approved = true }
+            .setOnDismissListener {
+                powerDialog = null
+                if (approved && activityResumed && !isFinishing && !isDestroyed) {
+                    declinedClockTarget = null
+                    proceed()
+                } else {
+                    declinedClockTarget = target
+                }
+            }
+            .showLogged(CloneSourceRestore.title)
     }
 
     private fun confirmCloneTemplateReplacement(
@@ -8088,20 +8125,165 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
     }
 
+    private fun showSavedCloneSettings() {
+        val product = AndroidSessionController.snapshotUiState().sessionViewState?.state?.snapshot?.info?.productName
+        val encoded = uiPreferences.all[SavedCloneSettings.key]?.toString()
+        val review = SavedCloneSettings.review(
+            encoded,
+            product,
+            formatFrequency = ::formatFrequencyForUnit,
+        )
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(SavedCloneSettings.title)
+            .setMessage(review.message)
+            .setNegativeButton("Close", null)
+        review.editable?.let { record ->
+            dialog.setNeutralButton(SavedCloneEditor.title) { _, _ ->
+                showSavedCloneEditor(record, requireNotNull(encoded))
+            }
+        }
+        review.usable?.let { record ->
+            dialog.setPositiveButton(SavedCloneSettings.useLabel) { _, _ ->
+                AndroidSessionController.useSavedCloneSettings(record)
+            }
+        }
+        dialog.showSavedCloneDialog(SavedCloneSettings.title)
+    }
+
+    private fun AlertDialog.Builder.showSavedCloneDialog(title: String): AlertDialog {
+        // The next dialog can be visible before the previous one finishes dismissing.
+        // Keep automatic clock sync suspended throughout review and editing.
+        val dialog = showLogged(title)
+        // Android's default landscape width stacks the three review actions in
+        // a clipped, scrollable footer on small phones. Give them a full row.
+        val metrics = resources.displayMetrics
+        dialog.window?.setLayout(minOf(metrics.widthPixels, (680 * metrics.density).toInt()), WRAP_CONTENT)
+        for (button in listOf(AlertDialog.BUTTON_NEUTRAL, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE)) {
+            dialog.getButton(button)?.isAllCaps = false
+        }
+        savedCloneDialog = dialog
+        dialog.setOnDismissListener { if (savedCloneDialog === dialog) savedCloneDialog = null }
+        return dialog
+    }
+
+    private fun showSavedCloneEditor(record: SavedCloneSettings, original: String) {
+        val editor = SavedCloneEditor(record, frequencyDisplayUnit == AndroidFrequencyDisplayUnit.KHZ)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val inset = (20 * resources.displayMetrics.density).toInt()
+            setPadding(inset, inset / 2, inset, 0)
+            addView(TextView(this@MainActivity).apply { text = editor.help })
+        }
+        // Avoid the live form's immediate-submit listeners, including on focus changes.
+        val inputs = editor.initial.mapValues { (field, initial) ->
+            val input: View = if (field == CloneField.EVENT) {
+                dialogSelectionSpinner(editor.events, EventType.valueOf(initial))
+            } else {
+                EditText(this).apply {
+                    inputType = when (field) {
+                        CloneField.STATION -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                        CloneField.START, CloneField.FINISH -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                        CloneField.DAYS, CloneField.ID_SPEED, CloneField.PATTERN_SPEED -> InputType.TYPE_CLASS_NUMBER
+                        else -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    }
+                    setSingleLine()
+                    setText(initial)
+                    setSelectAllOnFocus(true)
+                }
+            }
+            input.id = View.generateViewId()
+            val label = editor.label(field)
+            val row = if (resources.configuration.screenWidthDp >= 500) {
+                compactLabeledRow(label, input, labelWidthDp = 150) { it.labelFor = input.id }
+            } else {
+                stackedLabeledRow(label, input) { it.labelFor = input.id }
+            }
+            content.addView(row)
+            input
+        }
+        (inputs[CloneField.EVENT] as? Spinner)?.let { event ->
+            fun refreshSpeed() {
+                inputs[CloneField.PATTERN_SPEED]?.isEnabled =
+                    EventProfileSupport.patternSpeedBelongsToTimedEventSettings(event.selectedItem as EventType)
+            }
+            refreshSpeed()
+            event.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = refreshSpeed()
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(SavedCloneEditor.title)
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton(R.string.action_cancel, null)
+            .setPositiveButton(SavedCloneEditor.save, null)
+            .showSavedCloneDialog(SavedCloneEditor.title)
+
+        fun showError(message: String?) {
+            AlertDialog.Builder(this).setTitle(SavedCloneEditor.title).setMessage(message)
+                .setPositiveButton(android.R.string.ok, null).showLogged(SavedCloneEditor.title)
+        }
+        // A custom listener keeps the draft open on validation errors or a declined warning.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val draft = runCatching {
+                editor.prepare(inputs.mapValues { (_, view) ->
+                    if (view is Spinner) view.selectedItem.toString() else (view as EditText).text.toString()
+                })
+            }.getOrElse {
+                showError(it.message)
+                return@setOnClickListener
+            }
+            fun save() {
+                if (uiPreferences.getString(SavedCloneSettings.key, null) != original) {
+                    showError(SavedCloneEditor.changed)
+                    return
+                }
+                runCatching { uiPreferences.edit { putString(SavedCloneSettings.key, draft.encoded) } }.onFailure {
+                    showError(SavedCloneEditor.failed)
+                    return
+                }
+                // Retire the previously selected race before offering the revised copy.
+                AndroidSessionController.allowCloneTemplateTimedEventEdits()
+                dialog.dismiss()
+                showSavedCloneSettings()
+            }
+            if (draft.warning == null) {
+                save()
+            } else {
+                AlertDialog.Builder(this).setTitle(SavedCloneEditor.title).setMessage(draft.warning)
+                    .setNegativeButton(R.string.action_cancel, null)
+                    .setPositiveButton(SavedCloneEditor.save) { _, _ -> save() }
+                    .showLogged(SavedCloneEditor.title)
+            }
+        }
+    }
+
     private fun loadCloneSettingsFromAttachedDevice(requestedDeviceName: String?) {
         AndroidSessionController.reloadCloneTemplateFromAttachedDevice(
             context = applicationContext,
             requestedDeviceName = requestedDeviceName,
-        )
+        ) { result ->
+            // Probes and automated bench commands can use the session template.
+            // Only an explicit source load may replace local edits with a device reading.
+            result.getOrNull()?.state?.snapshot?.let { source ->
+                runCatching {
+                    val encoded = SavedCloneSettings.encode(source)
+                    uiPreferences.edit { putString(SavedCloneSettings.key, encoded) }
+                }.onFailure {
+                    Toast.makeText(applicationContext, SavedCloneSettings.saveFailedMessage, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun maybeRunCloneWithClockWarning(
         uiState: AndroidUiState,
         requestedDeviceName: String?,
+        approvedRestore: CloneSourceRestore?,
     ) {
         val selectedSnapshot = uiState.sessionViewState?.state?.snapshot ?: return
         if (!uiState.hasClockPhaseWarning) {
-            runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
+            runCloneWithStatusModal(requestedDeviceName, selectedSnapshot, approvedRestore)
             return
         }
 
@@ -8131,7 +8313,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                 text = getString(R.string.clone_continue)
                                 setOnClickListener {
                                     dialog.dismiss()
-                                    runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
+                                    runCloneWithStatusModal(requestedDeviceName, selectedSnapshot, approvedRestore)
                                 }
                             },
                             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
@@ -8145,7 +8327,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                     dialog.dismiss()
                                     if (isSignalSlinger) {
                                         // The firmware clone writes the clock after the target power check and GO 0.
-                                        runCloneWithStatusModal(requestedDeviceName, selectedSnapshot, syncClockToSystem = true)
+                                        runCloneWithStatusModal(requestedDeviceName, selectedSnapshot, approvedRestore, syncClockToSystem = true)
                                     } else {
                                         AndroidSessionController.runCurrentTimeSystemSync(
                                             context = applicationContext,
@@ -8153,7 +8335,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                             selectedSnapshot = selectedSnapshot,
                                         ) { result ->
                                             if (result.isSuccess) {
-                                                runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
+                                                runCloneWithStatusModal(requestedDeviceName, selectedSnapshot, approvedRestore)
                                             }
                                         }
                                     }
@@ -8196,6 +8378,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     private fun runCloneWithStatusModal(
         requestedDeviceName: String?,
         selectedSnapshot: DeviceSnapshot,
+        approvedRestore: CloneSourceRestore?,
         syncClockToSystem: Boolean = false,
     ) {
         val padding = (20 * resources.displayMetrics.density).toInt()
@@ -8241,6 +8424,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             context = applicationContext,
             requestedDeviceName = requestedDeviceName,
             syncClockToSystem = syncClockToSystem,
+            approvedRestore = approvedRestore,
             confirmPower = { message -> confirmTargetPower(message, getString(R.string.clone_continue)) },
         ) { result ->
             if (!userDismissed && dialog.isShowing) {

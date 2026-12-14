@@ -22,7 +22,10 @@ class TargetPowerConfirmationTest {
                 }
                 assertTrue(message.contains("disconnect external power"))
                 assertTrue(message.contains("suitable dummy load"))
-                assertTrue(message.contains("programming cable can stay connected"))
+                // Make the required data connection clear before asking about external power.
+                val cable = message.indexOf("The Configuration Cable MUST remain connected")
+                assertTrue(cable >= 0 && cable < message.indexOf("disconnect external power"))
+                assertTrue(message.contains("Disconnecting it will interrupt the operation"))
                 false
             }
             assertFalse(TargetPowerConfirmation.confirmClone(spare, scheduled, true, decline))

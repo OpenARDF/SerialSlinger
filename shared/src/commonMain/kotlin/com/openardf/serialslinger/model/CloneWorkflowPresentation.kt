@@ -88,10 +88,11 @@ object CloneWorkflowPresentationSupport {
             cloneContentDescription =
                 when {
                     sourceLabel == null -> "Load clone settings before cloning"
-                    attachedIsSource -> "Clone settings loaded from $sourceLabel; connect a different target device"
+                    attachedIsSource -> "Review and confirm restoring clone settings to $sourceLabel"
                     else -> "Clone settings loaded from $sourceLabel to ${attachedLabel ?: "the attached device"}"
                 },
-            cloneEnabled = templateLoaded && canClone && !attachedIsSource,
+            // The operator can restore the source after a separate, per-click warning.
+            cloneEnabled = templateLoaded && canClone,
             sourceLabel = sourceLabel,
             attachedLabel = attachedLabel,
         )

@@ -17,7 +17,11 @@ class DesktopCloneSwapWiringTest {
         // production Swing wiring covered even on a headless test runner.
         assertEquals(3, Regex("""\bcloneTimedEventSettings\(""").findAll(app).count())
         assertTrue(app.contains("submitButton.addActionListener { loadedSnapshot?.let { cloneTimedEventSettings(it) } }"))
-        assertTrue(app.contains("cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true)"))
+        assertTrue(app.contains("cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true, approvedRestore = restore)"))
+        // Same-source confirmation must precede clock adjustment and be verified again after the read.
+        val clone = app.substringAfter("private fun cloneTimedEventSettings(")
+        assertTrue(clone.substringBefore("maybeShowCloneClockReminder(").contains("CloneSourceRestore.action"))
+        assertTrue(clone.substringAfter("val targetRefresh =").substringBefore("val editable =").contains("CloneSourceRestore.requireCompatibleTarget("))
         assertEquals(1, Regex("""FirmwareCloneSession\.cloneFromTemplate\(""").findAll(app).count())
         val beforeClone = app.substringAfter("val confirmed = DeviceSessionController.confirmCloneTarget(")
             .substringBefore("FirmwareCloneSession.cloneFromTemplate(")

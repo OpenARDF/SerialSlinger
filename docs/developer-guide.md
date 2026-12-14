@@ -2,6 +2,27 @@
 
 SerialSlinger is a Kotlin Multiplatform project for configuring SignalSlinger devices through a desktop UI instead of raw serial commands.
 
+## Device terminology
+
+Use these terms consistently in the desktop and Android interfaces, help text,
+documentation, release notes and support messages.
+
+- **Program** or **programmed** refers to installing or updating firmware, including the bootloader.
+- **Configure** or **configured** refers to changing device settings. Cloning a spare, restoring settings, setting the clock and changing an event schedule all configure the device.
+
+When a workflow does both, describe the steps separately. For example, “Program the new firmware, then configure the transmitter for the event.”
+
+The same cable serves both purposes. Call it the **Programming Cable** when
+discussing firmware updates through the bootloader, the **Configuration Cable**
+when discussing device settings, or the **Programming/Configuration Cable**
+when both uses are relevant.
+
+**The Configuration Cable MUST remain connected** throughout cloning and
+device configuration, including clock changes and readback verification.
+Disconnecting it interrupts the operation. Keep this requirement separate
+from instructions to disconnect the external power supply. Reviewing or
+editing a saved clone offline requires no cable.
+
 ## Local Run
 
 From the repository root:

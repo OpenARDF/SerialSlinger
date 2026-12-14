@@ -5,6 +5,18 @@ import java.time.LocalDateTime
 
 /** Keep the operator's clock choice consistent between the warning and every MAS attempt. */
 class CloneClock(private val offset: Duration = Duration.ZERO) {
+    // A template can outlive the entire event. Its original day count, not a
+    // saved countdown, defines the last possible finish on the selected clock.
+    fun scheduleAvailable(settings: DeviceSettings, now: LocalDateTime = LocalDateTime.now()): Boolean =
+        JvmTimeSupport.isCloneScheduleEligible(
+            settings.startTimeCompact, settings.finishTimeCompact, projectedWriteTime(now),
+            settings.daysToRun, daysRemaining = null,
+        )
+
+    fun requireAvailableSchedule(settings: DeviceSettings) {
+        check(scheduleAvailable(settings)) { "All scheduled days have ended. Load new clone settings." }
+    }
+
     fun eventInProgress(
         settings: DeviceSettings,
         daysRemaining: Int? = null,
