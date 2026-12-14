@@ -54,6 +54,26 @@ closed-test progress, and production eligibility still need evidence.
   below the 10 MB app threshold for mandatory code optimization. Recheck the
   production candidate in App Bundle Explorer. [Play technical quality requirements](https://support.google.com/googleplay/android-developer/answer/17492799)
 
+### Firmware updates on Android and desktop
+
+- Before asking the operator to program a device, show its installed firmware
+  version and the newest compatible version available on GitHub.
+- If GitHub is unavailable and a newer compatible version is stored locally,
+  label it as the newest version saved on this phone, tablet or computer.
+  Make clear that the latest GitHub version could not be verified.
+- Make programming the displayed version the primary action. Keep a secondary
+  option to choose a saved or specific version for recovery.
+- Share version selection and the information shown before programming across
+  Android and desktop so operators can make the same choice on either platform.
+
+### Schedule editing on Android and desktop
+
+- When a change to the start or finish time would affect **Days To Run**, ask
+  the operator to choose the intended day count before submitting the schedule.
+- Validate the chosen count and the resulting multi-day duration. After
+  configuring the transmitter, read the schedule back from the device and
+  verify that it matches the requested settings.
+
 ### Future Device Controls
 
 - evaluate an advanced thermal shutdown threshold control; keep the cutoff
@@ -62,8 +82,9 @@ closed-test progress, and production eligibility still need evidence.
 
 ### Release Workflow
 
-- evaluate Developer ID signing and Apple notarization after the main-only,
-  dry-run-first release workflow has completed a production deployment
+- evaluate Developer ID signing and Apple notarization after a successful
+  dry run and production deployment from protected `main` under the
+  [development workflow](development-workflow.md)
 - evaluate automated Play production staged rollouts only after the protected
   internal-testing upload has been exercised and its readback is reliable
 
