@@ -14,6 +14,8 @@ on:
           - ubuntu-24.04
           - ubuntu-26.04
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [Development1, main]
     paths:
       - ".github/workflows/android-native-compatibility.yml"
       - "androidApp/build.gradle.kts"
@@ -30,7 +32,7 @@ on:
       - "scripts/check-android-native-compatibility.mjs"
       - "scripts/check-android-native-compatibility.test.mjs"
   push:
-    branches: [main]
+    branches: [Development1, main]
     paths:
       - ".github/workflows/android-native-compatibility.yml"
       - "androidApp/build.gradle.kts"

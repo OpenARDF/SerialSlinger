@@ -4,6 +4,21 @@ gradle := if os_family() == "windows" { "gradlew.bat" } else { "./gradlew" }
 default:
     @just --list
 
+# Check a focused topic before opening a pull request to Development1.
+branch-route-check:
+    git fetch origin
+    node scripts/check-branch-route.mjs topic
+
+# Check the clean, current Development1 tip before promotion to main.
+collector-preflight:
+    git fetch origin
+    node scripts/check-branch-route.mjs promotion
+
+# Check a sync topic that merges the exact main tip back into Development1.
+collector-sync-check:
+    git fetch origin
+    node scripts/check-branch-route.mjs sync
+
 # Run Gradle tasks through the repo wrapper.
 gradle +tasks:
     {{gradle}} {{tasks}}
@@ -42,6 +57,7 @@ android-signing-check:
 # Run repository-owned Node workflow and packaging tests.
 scripts-test:
     node --test \
+        scripts/check-branch-route.test.mjs \
         scripts/classify-ci-changes.test.mjs \
         scripts/check-android-native-compatibility.test.mjs \
         scripts/check-android-instrumentation-results.test.mjs \
