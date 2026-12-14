@@ -313,21 +313,9 @@ class FirmwareSettingsBackupStore(private val directory: File) {
         this["sourceVersion"] = backup.sourceVersion
         this["targetVersion"] = backup.targetVersion
         backup.settings.let { settings ->
-            this["stationId"] = settings.stationId
-            this["eventType"] = settings.eventType.name
-            settings.foxRole?.let { this["foxRole"] = it.name }
-            settings.arduconFoxRoleCode?.let { this["arduconFoxRoleCode"] = it.toString() }
+            putTimedEventSettings(settings)
             settings.patternText?.let { this["patternText"] = it }
-            this["idCodeSpeedWpm"] = settings.idCodeSpeedWpm.toString()
-            this["patternCodeSpeedWpm"] = settings.patternCodeSpeedWpm.toString()
-            settings.startTimeCompact?.let { this["startTimeCompact"] = it }
-            settings.finishTimeCompact?.let { this["finishTimeCompact"] = it }
-            this["daysToRun"] = settings.daysToRun.toString()
             this["defaultFrequencyHz"] = settings.defaultFrequencyHz.toString()
-            settings.lowFrequencyHz?.let { this["lowFrequencyHz"] = it.toString() }
-            settings.mediumFrequencyHz?.let { this["mediumFrequencyHz"] = it.toString() }
-            settings.highFrequencyHz?.let { this["highFrequencyHz"] = it.toString() }
-            settings.beaconFrequencyHz?.let { this["beaconFrequencyHz"] = it.toString() }
             settings.lowBatteryThresholdVolts?.let { this["lowBatteryThresholdVolts"] = it.toString() }
             settings.externalBatteryControlMode?.let { this["externalBatteryControlMode"] = it.name }
             this["transmissionsEnabled"] = settings.transmissionsEnabled.toString()
@@ -339,30 +327,15 @@ class FirmwareSettingsBackupStore(private val directory: File) {
     private fun decode(values: Properties): FirmwareSettingsBackup {
         require(values.getProperty("format") == "1") { "Unsupported firmware settings backup format." }
         fun required(name: String): String = requireNotNull(values.getProperty(name)) { "Backup is missing $name." }
-        fun long(name: String): Long? = values.getProperty(name)?.toLongOrNull()
         fun int(name: String): Int? = values.getProperty(name)?.toIntOrNull()
         fun double(name: String): Double? = values.getProperty(name)?.toDoubleOrNull()
         return FirmwareSettingsBackup(
             deviceUniqueId = required("uid"),
             sourceVersion = required("sourceVersion"),
             targetVersion = required("targetVersion"),
-            settings = DeviceSettings(
-                stationId = required("stationId"),
-                eventType = EventType.valueOf(required("eventType")),
-                foxRole = values.getProperty("foxRole")?.let(FoxRole::valueOf),
-                arduconFoxRoleCode = int("arduconFoxRoleCode"),
+            settings = values.timedEventSettings().copy(
                 patternText = values.getProperty("patternText"),
-                idCodeSpeedWpm = required("idCodeSpeedWpm").toInt(),
-                patternCodeSpeedWpm = required("patternCodeSpeedWpm").toInt(),
-                currentTimeCompact = null,
-                startTimeCompact = values.getProperty("startTimeCompact"),
-                finishTimeCompact = values.getProperty("finishTimeCompact"),
-                daysToRun = required("daysToRun").toInt(),
                 defaultFrequencyHz = required("defaultFrequencyHz").toLong(),
-                lowFrequencyHz = long("lowFrequencyHz"),
-                mediumFrequencyHz = long("mediumFrequencyHz"),
-                highFrequencyHz = long("highFrequencyHz"),
-                beaconFrequencyHz = long("beaconFrequencyHz"),
                 lowBatteryThresholdVolts = double("lowBatteryThresholdVolts"),
                 externalBatteryControlMode = values.getProperty("externalBatteryControlMode")?.let(ExternalBatteryControlMode::valueOf),
                 transmissionsEnabled = required("transmissionsEnabled").toBooleanStrict(),

@@ -20,6 +20,7 @@ object CloneDeviceIdentitySupport {
         }
     }
 
+    // Headless callers have no operator confirmation and must still reject a self-clone.
     fun requireDifferentDevice(
         templateSourceDeviceUniqueId: String?,
         targetDeviceUniqueId: String?,
@@ -30,7 +31,7 @@ object CloneDeviceIdentitySupport {
         val sourceId = requireNotNull(templateSourceDeviceUniqueId.normalizedDeviceUniqueId())
         error(
             "Clone cancelled because the attached SignalSlinger is the same unit that supplied " +
-                "the clone template (unit $sourceId). Connect a different SignalSlinger and try again.",
+                "the clone template (unit $sourceId). Use Clone in the app to confirm a restore to the original source.",
         )
     }
 

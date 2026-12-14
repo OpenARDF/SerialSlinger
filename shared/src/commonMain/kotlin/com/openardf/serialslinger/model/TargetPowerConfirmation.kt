@@ -38,9 +38,12 @@ object TargetPowerConfirmation {
         val voltage = target.status.externalBatteryVolts?.takeIf { it.isFinite() && it >= 0.0 }
         val report = voltage?.let { "The target last reported $it V at the external power input. This reading may be stale." }
             ?: "The target’s external voltage is unavailable."
-        return "$report\n\n$timing\n\n" +
+        // The data connection must stay intact even when the external supply is removed.
+        return "$report\n\n" +
+            "The Configuration Cable MUST remain connected until SerialSlinger finishes. " +
+            "Disconnecting it will interrupt the operation.\n\n$timing\n\n" +
             "Before continuing, disconnect external power from the target or attach a suitable dummy load " +
-            "to its antenna connector. The programming cable can stay connected. " +
+            "to its antenna connector. " +
             "Connect an antenna or dummy load before restoring external power."
     }
 }

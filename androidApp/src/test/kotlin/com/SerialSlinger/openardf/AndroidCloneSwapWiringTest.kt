@@ -33,6 +33,10 @@ class AndroidCloneSwapWiringTest {
         assertEquals(2, Regex("""\bmaybeRunCloneWithClockWarning\(""").findAll(activity).count())
         val actions = activity.substringAfter("private fun headerCloneControls(").substringBefore("private fun confirmCloneTemplateReplacement(")
         assertTrue(actions.substringAfter("weightedButton(presentation.cloneLabel").contains("maybeRunCloneWithClockWarning("))
+        // Only the foreground operator can authorize the original source, never a debug command.
+        assertTrue(actions.contains("confirmSourceRestore(restore, uiState, ::proceed)"))
+        assertTrue(actions.contains("approved && activityResumed"))
+        assertTrue(controller.substringAfter("val targetRefresh =").substringBefore("val editable =").contains("CloneSourceRestore.requireCompatibleTarget("))
         assertEquals(1, Regex("""AndroidSessionController\.runCloneTimedEventSettings\(""").findAll(activity).count())
         assertTrue(activity.substringAfter("private fun runCloneWithStatusModal(").contains("selectedSnapshot = selectedSnapshot"))
         assertEquals(1, Regex("""\brunCloneTimedEventSettings\(""").findAll(controller).count())

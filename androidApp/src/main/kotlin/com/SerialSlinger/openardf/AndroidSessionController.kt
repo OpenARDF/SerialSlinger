@@ -31,11 +31,12 @@ import com.openardf.serialslinger.model.FIRMWARE_SETTINGS_REBOOT_VERIFICATION_AT
 import com.openardf.serialslinger.model.JvmTimeSupport
 import com.openardf.serialslinger.model.ClockPhaseSample
 import com.openardf.serialslinger.model.CloneTemplateEligibility
+import com.openardf.serialslinger.model.SavedCloneSettings
 import com.openardf.serialslinger.model.CloneClock
 import com.openardf.serialslinger.model.CloneSettingsSupport
 import com.openardf.serialslinger.model.TargetPowerConfirmation
 import com.openardf.serialslinger.model.CloneClockReadback
-import com.openardf.serialslinger.model.CloneDeviceIdentitySupport
+import com.openardf.serialslinger.model.CloneSourceRestore
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
 import com.openardf.serialslinger.model.SchedulePresentation
 import com.openardf.serialslinger.model.PastStartSchedule
@@ -235,6 +236,7 @@ private data class ClonePreflight(
     val daysRemaining: Int?,
     val templateSettings: DeviceSettings?,
     val templateSourceDeviceUniqueId: String?,
+    val templateProduct: String?,
     val target: AndroidConnectionTarget?,
     val busy: Boolean,
 )
@@ -602,6 +604,7 @@ object AndroidSessionController {
         requestedTarget: AndroidConnectionTarget? = null,
         source: String = "ui",
         syncClockToSystem: Boolean = false,
+        approvedRestore: CloneSourceRestore? = null,
         confirmPower: ((String) -> Boolean)? = null,
         onComplete: ((Result<CloneSubmitResult>) -> Unit)? = null,
     ) {
@@ -613,6 +616,7 @@ object AndroidSessionController {
                     daysRemaining = cloneTemplateDaysRemaining,
                     templateSettings = cloneTemplateSettings,
                     templateSourceDeviceUniqueId = cloneTemplateSourceDeviceUniqueId,
+                    templateProduct = cloneTemplateMemory.sourceProduct,
                     target = resolveRequestedTargetLocked(
                         requestedTarget = requestedTarget,
                         requestedDeviceName = requestedDeviceName,
@@ -663,6 +667,7 @@ object AndroidSessionController {
                 resolvedTarget = target
                 val targetIsArduconTransport =
                     (target as? AndroidConnectionTarget.Usb)?.baudRate == arduconAppBaudRate
+                clock.requireAvailableSchedule(templateSettings)
                 val targetRefresh = DeviceSessionController.refreshFromDevice(
                     if (sourceIsArducon) sessionState else DeviceSessionWorkflow.connected(),
                     transport,
@@ -675,11 +680,10 @@ object AndroidSessionController {
                 val targetSnapshot = requireNotNull(targetRefresh.state.snapshot)
                 val targetIsArducon = targetSnapshot.info.productName.equals("Arducon", ignoreCase = true)
                 require(targetIsArducon || hasSignalSlingerReportLine(targetRefresh.linesReceived)) {
-                    "The attached device did not respond. Check the configuration cable and try again."
+                    "The attached device did not respond. Check the Configuration Cable and try again."
                 }
-                CloneDeviceIdentitySupport.requireDifferentDevice(
-                    templateSourceDeviceUniqueId = templateSourceDeviceUniqueId,
-                    targetDeviceUniqueId = targetSnapshot.info.deviceUniqueId,
+                CloneSourceRestore.requireCompatibleTarget(
+                    clonePreflight.templateProduct, templateSourceDeviceUniqueId, templateSettings, targetSnapshot.info, approvedRestore,
                 )
                 clearFirmwareCloneBufferedFragments(transport)
                 val possibleNewDeviceReasons =
@@ -702,7 +706,7 @@ object AndroidSessionController {
                     val refreshed = DeviceSessionController.refreshFromDevice(submitResult.state, transport, startEditing = true)
                     cloneFailureTraceEntries = cloneFailureTraceEntries + refreshed.traceEntries
                     require(hasSignalSlingerReportLine(refreshed.linesReceived)) {
-                        "The attached device did not respond during clone verification. Check the configuration cable and try again."
+                        "The attached device did not respond during clone verification. Check the Configuration Cable and try again."
                     }
                     val clockSample = postLoadClockSample(transport, refreshed)
                     val finalRefresh = clockSample?.first ?: refreshed
@@ -757,6 +761,8 @@ object AndroidSessionController {
                     confirmPower = confirmPower,
                 )
                 if (!confirmed) throw ClonePowerDeclined()
+                // Recheck after the modal in case the last scheduled day just ended.
+                clock.requireAvailableSchedule(templateSettings)
                 val firmwareCloneResult =
                     FirmwareCloneSession.cloneFromTemplate(
                         transport = transport,
@@ -775,7 +781,7 @@ object AndroidSessionController {
                     )
                     cloneFailureTraceEntries = cloneFailureTraceEntries + refreshed.traceEntries
                     require(hasSignalSlingerReportLine(refreshed.linesReceived)) {
-                        "The attached device did not respond during clone verification. Check the configuration cable and try again."
+                        "The attached device did not respond during clone verification. Check the Configuration Cable and try again."
                     }
                     val clockSample = postLoadClockSample(transport, refreshed)
                     val finalRefresh = clockSample?.first ?: refreshed
@@ -889,6 +895,23 @@ object AndroidSessionController {
         }
     }
 
+    fun useSavedCloneSettings(record: SavedCloneSettings) {
+        synchronized(this) {
+            // The connected unit may have changed while the operator read the dialog.
+            val busy = probeInFlight || connectedDeviceIdentityReloadInProgress || cloneInFlight ||
+                currentTimeSyncInFlight || firmwareUpdateProgress != null
+            val unavailable = if (busy) {
+                "Wait for the current operation to finish, then select Saved Clone again."
+            } else {
+                record.unavailableReason(latestSessionViewState?.state?.snapshot?.info?.productName)
+            }
+            if (unavailable == null) cloneTemplateMemory.useSaved(record)
+            statusText = unavailable ?: "Using saved clone settings from ${record.sourceLabel}."
+            statusIsError = unavailable != null
+        }
+        notifyListeners()
+    }
+
     fun reloadCloneTemplateFromAttachedDevice(
         context: Context,
         requestedDeviceName: String? = null,
@@ -931,9 +954,10 @@ object AndroidSessionController {
                     onFailure = { Result.failure(it) },
                 )
             synchronized(this) {
-                effectiveResult.getOrNull()?.state?.snapshot?.let(::rememberCloneTemplateFrom)
                 if (effectiveResult.isSuccess) {
-                    cloneTemplateTimedEventEditsLocked = true
+                    // A new explicit source supersedes the whole previous race, including
+                    // optional fields that the newly attached product may not support.
+                    cloneTemplateMemory.load(requireNotNull(effectiveResult.getOrThrow().state.snapshot))
                     val sourceLabel =
                         CloneWorkflowPresentationSupport.deviceLabel(
                             settings = cloneTemplateSettings,
@@ -989,7 +1013,9 @@ object AndroidSessionController {
         if (latestLoadedTarget == null) {
             return false
         }
-        if (!snapshot.capabilities.supportsScheduling) {
+        if (!snapshot.capabilities.supportsScheduling ||
+            !cloneTemplateMemory.sourceProduct.equals(snapshot.info.productName, ignoreCase = true)
+        ) {
             return false
         }
         return CloneTemplateEligibility.hasCompleteTimedEventSettings(
@@ -1016,6 +1042,9 @@ object AndroidSessionController {
             ?: return IllegalStateException("Load the source SignalSlinger before using Clone.")
         if (!snapshot.capabilities.supportsScheduling) {
             return IllegalStateException("Clone requires a SignalSlinger snapshot with timed-event support.")
+        }
+        if (!preflight.templateProduct.equals(snapshot.info.productName, ignoreCase = true)) {
+            return IllegalStateException("The clone settings and target are for different products.")
         }
         if (
             !CloneTemplateEligibility.hasCompleteTimedEventSettings(
@@ -1614,9 +1643,7 @@ object AndroidSessionController {
                     resolvedTarget?.let(::rememberLoadedTargetLocked)
                     replacementReloadNeedsReview = false
                     // Reading a clone target must not silently disarm the explicitly loaded source template.
-                    if (cloneTemplateSettings == null) {
-                        displayedLoadResult.state.snapshot?.let(::rememberCloneTemplateFrom)
-                    }
+                    cloneTemplateMemory.seedIfEmpty(displayedLoadResult.state.snapshot)
                     applySnapshotDrafts(displayedLoadResult.state.snapshot, refreshClockDisplayAnchor = false)
                     clockAnchor?.let { anchor ->
                         applyClockDisplayAnchor(
@@ -5602,13 +5629,6 @@ object AndroidSessionController {
             ?: ""
     }
 
-    private fun rememberCloneTemplateFrom(sourceSnapshot: DeviceSnapshot) {
-        rememberCloneTemplateFrom(sourceSnapshot.settings)
-        cloneTemplateSourceDeviceUniqueId = sourceSnapshot.info.deviceUniqueId
-        cloneTemplateDaysRemaining = sourceSnapshot.status.daysRemaining
-        cloneTemplateTimedEventEditsLocked = false
-    }
-
     private fun possibleNewDeviceReasons(
         previousSnapshot: DeviceSnapshot?,
         loadedSnapshot: DeviceSnapshot?,
@@ -5653,32 +5673,6 @@ object AndroidSessionController {
         return JvmTimeSupport.normalizeCurrentTimeCompactForDisplay(settings.currentTimeCompact) != null
     }
 
-    private fun rememberCloneTemplateFrom(sourceSettings: DeviceSettings) {
-        val existingTemplate = cloneTemplateSettings
-        cloneTemplateSettings =
-            if (existingTemplate == null) {
-                sourceSettings
-            } else {
-                existingTemplate.copy(
-                    stationId = sourceSettings.stationId,
-                    eventType = sourceSettings.eventType,
-                    foxRole = sourceSettings.foxRole,
-                    idCodeSpeedWpm = sourceSettings.idCodeSpeedWpm,
-                    patternText = sourceSettings.patternText,
-                    patternCodeSpeedWpm = sourceSettings.patternCodeSpeedWpm,
-                    currentTimeCompact = sourceSettings.currentTimeCompact,
-                    startTimeCompact = sourceSettings.startTimeCompact,
-                    finishTimeCompact = sourceSettings.finishTimeCompact,
-                    daysToRun = sourceSettings.daysToRun,
-                    lowFrequencyHz = sourceSettings.lowFrequencyHz,
-                    mediumFrequencyHz = sourceSettings.mediumFrequencyHz,
-                    highFrequencyHz = sourceSettings.highFrequencyHz,
-                    beaconFrequencyHz = sourceSettings.beaconFrequencyHz,
-                    amToneFrequency = sourceSettings.amToneFrequency,
-                )
-            }
-    }
-
     private fun rememberCloneTemplateTimedEventFieldsFrom(sourceSnapshot: DeviceSnapshot?) {
         if (sourceSnapshot == null || cloneTemplateTimedEventEditsLocked) {
             return
@@ -5702,6 +5696,7 @@ object AndroidSessionController {
                 amToneFrequency = sourceSettings.amToneFrequency,
             )
         cloneTemplateSourceDeviceUniqueId = sourceSnapshot.info.deviceUniqueId
+        cloneTemplateMemory.sourceProduct = sourceSnapshot.info.productName
         cloneTemplateDaysRemaining = sourceSnapshot.status.daysRemaining
     }
 
@@ -6476,7 +6471,7 @@ object AndroidSessionController {
                             traceEntries = displayedReloadResult.traceEntries,
                         )
                         rememberLoadedTargetLocked(AndroidConnectionTarget.Usb(startState.getOrThrow().deviceName))
-                        cloneTemplateMemory.seedAfterFirmwareReload(displayedReloadResult.state.snapshot)
+                        cloneTemplateMemory.seedIfEmpty(displayedReloadResult.state.snapshot)
                         applySnapshotDrafts(displayedReloadResult.state.snapshot, refreshClockDisplayAnchor = false)
                         outcome.reloadResult.clockAnchor?.let { anchor ->
                             applyClockDisplayAnchor(
@@ -6765,7 +6760,7 @@ object AndroidSessionController {
                             traceEntries = displayedReloadResult.traceEntries,
                         )
                         rememberLoadedTargetLocked(AndroidConnectionTarget.Usb(startState.getOrThrow().deviceName))
-                        cloneTemplateMemory.seedAfterFirmwareReload(displayedReloadResult.state.snapshot)
+                        cloneTemplateMemory.seedIfEmpty(displayedReloadResult.state.snapshot)
                         applySnapshotDrafts(displayedReloadResult.state.snapshot, refreshClockDisplayAnchor = false)
                     } else {
                         latestSessionViewState = null

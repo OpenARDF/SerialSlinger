@@ -31,7 +31,7 @@ class CloneWorkflowPresentationTest {
         assertNull(presentation.replacementConfirmationMessage)
     }
 
-    @Test fun loadedSourceCanBeReloadedButNotClonedOntoItself() {
+    @Test fun loadedSourceCanBeReloadedOrRestoredAfterConfirmation() {
         val presentation = CloneWorkflowPresentationSupport.present(
             templateLoaded = true,
             canLoadTemplate = true,
@@ -45,7 +45,8 @@ class CloneWorkflowPresentationTest {
         assertEquals("Reload Clone Settings", presentation.loadLabel)
         assertEquals(CloneTemplateLoadMode.RELOAD, presentation.loadMode)
         assertEquals("Clone (Settings Loaded from FOX 3)", presentation.cloneLabel)
-        assertFalse(presentation.cloneEnabled)
+        assertTrue(presentation.cloneEnabled)
+        assertTrue(presentation.cloneContentDescription.contains("confirm restoring"))
         assertNull(presentation.replacementConfirmationMessage)
     }
 

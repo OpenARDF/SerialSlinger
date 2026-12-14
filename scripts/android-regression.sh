@@ -269,7 +269,7 @@ restore_original_settings() {
 	# Never re-arm the temporary test schedule after a failed restore.
 	if [[ "$restore_failed" -eq 0 && "$ORIGINAL_EVENT_ENABLED" == "true" ]]; then
 		# GO 1 starts a manual event aligned to the hour. GO 2 re-arms the
-		# programmed schedule, preserving the slot and the original finish.
+		# configured schedule, preserving the slot and the original finish.
 		run_restore_command "restore-event-state" raw-command "$ORIGINAL_START_COMMAND" || restore_failed=1
 	else
 		run_restore_command "restore-event-state" raw-command "GO 0" || restore_failed=1

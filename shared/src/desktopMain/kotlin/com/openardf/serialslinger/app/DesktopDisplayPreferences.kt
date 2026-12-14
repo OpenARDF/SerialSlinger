@@ -2,6 +2,7 @@ package com.openardf.serialslinger.app
 
 import com.openardf.serialslinger.model.FrequencySupport
 import com.openardf.serialslinger.model.TimedEventDefaultFrequencies
+import com.openardf.serialslinger.model.SavedCloneSettings
 import java.util.prefs.Preferences
 
 enum class FrequencyDisplayUnit {
@@ -64,6 +65,14 @@ object PreferencesDesktopDisplayPreferencesStore : DesktopDisplayPreferencesStor
     private const val keyTimedEventDefaultFrequency3Hz = "timedEventDefaultFrequency3Hz"
     private const val keyTimedEventDefaultFrequencyBHz = "timedEventDefaultFrequencyBHz"
     private val preferences: Preferences = Preferences.userRoot().node(nodePath)
+
+    // A display preference change must never rewrite the last explicitly loaded race.
+    fun readSavedClone(): String? = preferences.get(SavedCloneSettings.key, null)
+
+    fun saveClone(encoded: String) {
+        preferences.put(SavedCloneSettings.key, encoded)
+        preferences.flush()
+    }
 
     override fun load(): DesktopDisplayPreferences {
         return DesktopDisplayPreferences(

@@ -5,8 +5,10 @@ import com.openardf.serialslinger.model.JvmTimeSupport
 import com.openardf.serialslinger.model.ConnectionState
 import com.openardf.serialslinger.model.ArduconFoxRole
 import com.openardf.serialslinger.model.ChampionshipSettingsSupport
-import com.openardf.serialslinger.model.CloneDeviceIdentitySupport
+import com.openardf.serialslinger.model.CloneSourceRestore
 import com.openardf.serialslinger.model.CloneTemplateEligibility
+import com.openardf.serialslinger.model.SavedCloneSettings
+import com.openardf.serialslinger.model.SavedCloneEditor
 import com.openardf.serialslinger.model.CloneClockReadback
 import com.openardf.serialslinger.model.CloneTemplateLoadMode
 import com.openardf.serialslinger.model.CloneWorkflowPresentation
@@ -709,6 +711,10 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     ).apply {
         isEnabled = false
     }
+    private val savedCloneButton = JButton("Saved Clone…").apply {
+        toolTipText = "Review or reuse the last saved clone settings, even without a connected device."
+        addActionListener { showSavedCloneSettings() }
+    }
     private val cloneTemplateLabel = JLabel("Clone template not set")
     private val headlineLabel = JLabel(" ")
     private val statusLabel = JLabel("Idle")
@@ -1404,6 +1410,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 JPanel().apply {
                     layout = BoxLayout(this, BoxLayout.X_AXIS)
                     alignmentX = Component.LEFT_ALIGNMENT
+                    add(savedCloneButton)
+                    add(Box.createHorizontalStrut(8))
                     add(loadCloneTemplateButton)
                     add(Box.createHorizontalStrut(8))
                     add(submitButton)
@@ -2446,6 +2454,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
 
     private fun updateCloneWorkflowControls(isBusy: Boolean = backgroundWorkInProgress) {
         val presentation = cloneWorkflowPresentation(isBusy)
+        savedCloneButton.isEnabled = !isBusy
         loadCloneTemplateButton.text = presentation.loadLabel
         loadCloneTemplateButton.toolTipText = presentation.loadContentDescription
         loadCloneTemplateButton.isEnabled = presentation.loadEnabled
@@ -4268,7 +4277,11 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         }
     }
 
-    private fun cloneTimedEventSettings(selectedSnapshot: DeviceSnapshot, skipClockWarning: Boolean = false) {
+    private fun cloneTimedEventSettings(
+        selectedSnapshot: DeviceSnapshot,
+        skipClockWarning: Boolean = false,
+        approvedRestore: CloneSourceRestore? = null,
+    ) {
         if (!cloneSessionTemplateLocked) {
             JOptionPane.showMessageDialog(this, "Load Clone Settings from a source device before cloning.")
             return
@@ -4278,6 +4291,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         val snapshot = loadedSnapshot
         val templateSettings = cloneTemplateSettings
         val templateSourceDeviceUniqueId = cloneTemplateSourceDeviceUniqueId
+        val templateProduct = cloneTemplateSourceProductName
         if (transport == null || state == null || snapshot == null || templateSettings == null) {
             JOptionPane.showMessageDialog(this, "Connect and load a supported device first.")
             return
@@ -4287,6 +4301,17 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         ) {
             setStatus("The attached device changed. Review its settings, then select Clone again.")
             return
+        }
+        // Ask before any clock adjustment. Only the same click can carry approval
+        // through the optional Arducon sync and subsequent target read.
+        val restore = approvedRestore ?: CloneSourceRestore.forTarget(
+            templateSourceDeviceUniqueId, templateSettings, selectedSnapshot.info,
+        )?.also {
+            if (!confirmTargetPower(it.message, CloneSourceRestore.action, title = CloneSourceRestore.title)) {
+                automaticDeviceTimeSyncFailureSuppressed = true
+                setStatus("Clone cancelled before writing.")
+                return
+            }
         }
         val isArducon = snapshot.info.productName.equals("Arducon", ignoreCase = true)
         val deviceClock = CloneClock(deviceTimeOffset ?: Duration.ZERO)
@@ -4321,7 +4346,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                     if (isArducon) {
                         syncDeviceTimeToSystem {
                             if (it) {
-                                Timer(1) { cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true) }.apply {
+                                Timer(1) { cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true, approvedRestore = restore) }.apply {
                                     isRepeats = false
                                     start()
                                 }
@@ -4351,6 +4376,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             // SignalSlinger is verified again after the target settings read, at the write boundary.
             verifyConnectedIdentity = false,
         ) {
+            clock.requireAvailableSchedule(templateSettings)
             val targetRefresh = DeviceSessionController.refreshFromDevice(
                 if (isArducon) state else DeviceSessionWorkflow.connected(),
                 transport,
@@ -4364,9 +4390,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             )
             val targetSnapshot = requireNotNull(targetRefresh.state.snapshot)
             requireLoadResponses(requireNotNull(currentConnectedPortPath), targetRefresh)
-            CloneDeviceIdentitySupport.requireDifferentDevice(
-                templateSourceDeviceUniqueId = templateSourceDeviceUniqueId,
-                targetDeviceUniqueId = targetSnapshot.info.deviceUniqueId,
+            CloneSourceRestore.requireCompatibleTarget(
+                templateProduct, templateSourceDeviceUniqueId, templateSettings, targetSnapshot.info, restore,
             )
             val editable = DesktopCloneSupport.buildEditableSettings(targetSnapshot.settings, templateSettings, targetSnapshot.capabilities)
             val validated = editable.toValidatedDeviceSettings()
@@ -4506,6 +4531,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             check(currentTransport === transport && currentConnectedPortPath == targetPort) {
                 "The connection changed. Review the attached device settings and select Clone again."
             }
+            // The last scheduled day may have ended while the power dialog was open.
+            clock.requireAvailableSchedule(templateSettings)
             setBusyProgress(20, 100, "Starting firmware clone")
             val firmwareCloneResult = FirmwareCloneSession.cloneFromTemplate(
                 transport = transport,
@@ -4673,6 +4700,70 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         return true
     }
 
+    private fun showSavedCloneSettings() {
+        // Block automatic clock sync while either modal owns the Swing event loop.
+        appMessageDialogDepth++
+        val record = try {
+            reviewOrEditSavedClone()
+        } finally {
+            appMessageDialogDepth--
+        } ?: return
+        if (backgroundWorkInProgress) return
+        record.unavailableReason(selectedDeviceMode().productName)?.let {
+            setStatus(it)
+            return
+        }
+        // Keep the connected device's form, time offset and identity completely separate.
+        cloneTemplateSettings = record.settings
+        cloneTemplateSourceDeviceUniqueId = record.sourceUid
+        cloneTemplateSourceProductName = record.sourceProduct
+        cloneTemplateDaysRemaining = null
+        setCloneSessionTemplateLocked(true)
+        updateCloneTemplateLabel(cloneTemplateAttachedDeviceStateMessage(), Color(0x0B, 0x3D, 0x91))
+        setStatus("Using saved clone settings from ${record.sourceLabel}.")
+    }
+
+    private fun reviewOrEditSavedClone(): SavedCloneSettings? {
+        val store = PreferencesDesktopDisplayPreferencesStore
+        while (true) {
+            val encoded = runCatching { store.readSavedClone() }.getOrElse {
+                JOptionPane.showMessageDialog(this, SavedCloneSettings.unreadableMessage)
+                return null
+            }
+            val review = SavedCloneSettings.review(
+                encoded, selectedDeviceMode().productName, formatFrequency = ::formatFrequencyForDisplay,
+            )
+            val actions = buildList {
+                if (review.usable != null) add(SavedCloneSettings.useLabel)
+                if (review.editable != null) add(SavedCloneEditor.title)
+                add("Close")
+            }
+            val choice = JOptionPane.showOptionDialog(
+                this, review.message, SavedCloneSettings.title, JOptionPane.DEFAULT_OPTION,
+                JOptionPane.PLAIN_MESSAGE, null, actions.toTypedArray(), "Close",
+            )
+            when (actions.getOrNull(choice)) {
+                SavedCloneSettings.useLabel -> return review.usable
+                SavedCloneEditor.title -> {
+                    val editor = SavedCloneEditor(
+                        requireNotNull(review.editable), displayPreferences.frequencyDisplayUnit == FrequencyDisplayUnit.KHZ,
+                    )
+                    val saved = DesktopCloneEditor(editor).show(this) { updated ->
+                        check(store.readSavedClone() == encoded) { SavedCloneEditor.changed }
+                        runCatching { store.saveClone(updated) }.getOrElse { error(SavedCloneEditor.failed) }
+                    }
+                    if (!saved) return null
+                    // Do not leave Clone pointing at the pre-edit race. Show the new
+                    // record and let the operator explicitly select Use for Cloning.
+                    setCloneSessionTemplateLocked(false)
+                    updateCloneTemplateLabel("Saved clone updated. Select Use for Cloning in Saved Clone.")
+                    setStatus("Saved clone settings updated locally.")
+                }
+                else -> return null
+            }
+        }
+    }
+
     private fun reloadCloneTemplateFromAttachedDevice(replacementConfirmed: Boolean = false) {
         val portPath = currentConnectedPortPath
         if (portPath == null || currentState?.connectionState != ConnectionState.CONNECTED) {
@@ -4765,7 +4856,15 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                     "Clone settings loaded from $sourceLabel.",
                     Color(0x0B, 0x3D, 0x91),
                 )
-                setStatus("Clone settings loaded from $sourceLabel.")
+                // A failed reload or an automatic probe must preserve any offline edits.
+                runCatching {
+                    PreferencesDesktopDisplayPreferencesStore.saveClone(SavedCloneSettings.encode(loadedSourceSnapshot))
+                }.onSuccess {
+                    setStatus("Clone settings loaded and saved from $sourceLabel.")
+                }.onFailure {
+                    setStatus(SavedCloneSettings.saveFailedMessage)
+                    JOptionPane.showMessageDialog(this, SavedCloneSettings.saveFailedMessage, SavedCloneSettings.title, JOptionPane.WARNING_MESSAGE)
+                }
             }
         }
     }
@@ -7132,8 +7231,11 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     }
 
     private fun replaceCloneTemplateFrom(sourceSnapshot: DeviceSnapshot) {
-        rememberCloneTemplateFrom(sourceSnapshot)
-        // Only an explicit Load/Replace action may change which unit supplied the template.
+        // Replace the entire template, including the source clock and Arducon tone.
+        // A merge would retain fields from the previously saved race.
+        cloneTemplateSettings = sourceSnapshot.settings
+        cloneTemplateDaysRemaining = sourceSnapshot.status.daysRemaining
+        cloneTemplateSourceProductName = sourceSnapshot.info.productName
         cloneTemplateSourceDeviceUniqueId = sourceSnapshot.info.deviceUniqueId
     }
 

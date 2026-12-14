@@ -31,6 +31,9 @@ class MainActivityInstrumentedTest {
                 val settings = texts.filterIsInstance<Button>().single { it.text.toString() == "Settings" }
                 val tools = texts.filterIsInstance<Button>().single { it.text.toString() == "Tools" }
                 assertTrue("Hardware-free diagnostic tools must remain reachable", tools.isEnabled)
+                // The operator may be checking the race after every transmitter has been deployed.
+                val saved = texts.filterIsInstance<Button>().single { it.text.toString() == "Saved Clone" }
+                assertTrue("Saved clone settings must be readable offline", saved.isEnabled)
 
                 // A physical-device run may begin disconnected, while USB discovery is in flight,
                 // or with a supported transmitter already loaded. Every state must keep the
