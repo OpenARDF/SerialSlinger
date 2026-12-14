@@ -8,7 +8,8 @@ on:
         required: false
         type: string
   pull_request:
-    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+    branches: [Development1, main]
     paths:
       - ".github/workflows/linux-desktop-smoke.yml"
       - "build.gradle.kts"
@@ -21,7 +22,7 @@ on:
       - "settings.gradle.kts"
       - "shared/**"
   push:
-    branches: [main]
+    branches: [Development1, main]
     paths:
       - ".github/workflows/linux-desktop-smoke.yml"
       - "build.gradle.kts"

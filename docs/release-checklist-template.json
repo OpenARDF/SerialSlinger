@@ -146,7 +146,7 @@
     },
     {
       "id": "merged-to-main",
-      "description": "Squash-merge the verified release candidate pull request into protected main and record the resulting exact source commit and successful required check.",
+      "description": "Promote Development1 by squash pull request into protected main. Record the candidate commit and successful required check, then verify the sync PR back into Development1.",
       "status": "pending",
       "evidence": "",
       "skipReason": "",
