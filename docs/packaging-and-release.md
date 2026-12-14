@@ -89,7 +89,7 @@ It:
 - reads back every draft asset before making the release public
 - refreshes moving `jdeploy` metadata only after the immutable release succeeds, while preserving the previous primary as its fallback
 
-Pull requests and pushes to `main` run the desktop/Android build-and-test workflow. Checklist/release-note-only changes use the same required check but skip the Android SDK and Gradle lane; source, script, workflow, build, and general documentation changes receive the complete gate. Separate pinned Linux and Windows workflows install the local jDeploy package and execute its hardware-free version probe through the genuine installed launcher on native x64 and ARM64 GitHub-hosted runners. Their manual path accepts a `release_tag`, downloads the exact public installer for that tag, and probes the installed release.
+Pull requests and pushes to `Development1` and `main` run the desktop/Android build-and-test workflow. Checklist/release-note-only changes use the same required check but skip the Android SDK and Gradle lane; source, script, workflow, build, and general documentation changes receive the complete gate. Separate pinned Linux and Windows workflows install the local jDeploy package and execute its hardware-free version probe through the genuine installed launcher on native x64 and ARM64 GitHub-hosted runners. Their manual path accepts a `release_tag`, downloads the exact public installer for that tag, and probes the installed release.
 
 The intended release flow is:
 
@@ -106,8 +106,8 @@ The intended release flow is:
 8. run the desktop app regression series on macOS with a real attached SignalSlinger
 9. run `just macos-installed-smoke`, review the hosted Windows Intel x64, Windows ARM64, Linux Intel x64, and Linux ARM64 candidate results, and dispatch the ARM64 workflows with the release tag after publication; record concrete evidence for each architecture or an explicit skip reason and requester
 10. create `docs/release-notes/vX.Y.Z.md` from [release-notes-template.md](/Users/charlesscharlau/Documents/GitHub/SerialSlinger/docs/release-notes-template.md), validate it with `npm run release:notes -- --checklist <checklist.json>`, and provide the Android release-notes section as copyable Play Console text
-11. copy [release-checklist-template.json](/Users/charlesscharlau/Documents/GitHub/SerialSlinger/docs/release-checklist-template.json), mark each pre-tag item `done` with evidence or `skipped` with `skipReason` and `skipRequestedBy`, then run `npm run release:checklist -- --file <checklist.json> --phase pre-tag`
-12. squash-merge the release-candidate pull request into protected `main` and wait for that exact commit's required source gate
+11. copy [release-checklist-template.json](release-checklist-template.json), record the acceptance evidence and leave `merged-to-main` pending
+12. follow [candidate preparation](release-workflow.md#candidate-preparation) to merge into `Development1`, promote to protected `main` by PR and sync back by PR. Record the resulting check in an evidence-only topic, validate the pre-tag checklist, repeat promotion and sync, and verify the final source commit's required check
 13. dispatch `jDeploy Release` with `publish=false`, review the proven artifact and generated manifest, and correct any failure before publication
 14. dispatch the same version from the same protected `main` commit with `publish=true`, approve the `production` environment job, and watch it through publication and metadata readback
 15. download the public release, verify it against `release-manifest.json`, and verify the GitHub attestation; the manifest and workflow run replace tag-only and post-publication evidence commits

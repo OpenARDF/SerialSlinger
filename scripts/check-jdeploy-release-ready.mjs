@@ -278,6 +278,7 @@ ensure(
 );
 
 for (const testScript of [
+  "scripts/check-branch-route.test.mjs",
   "scripts/check-android-instrumentation-results.test.mjs",
   "scripts/classify-ci-changes.test.mjs",
   "scripts/check-release-checklist.test.mjs",

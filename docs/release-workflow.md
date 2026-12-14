@@ -5,14 +5,14 @@ the repository root unless stated otherwise.
 
 ## Branch And Approval Model
 
-- `main` is the single integration and release branch.
-- Start each development slice from synchronized `main` on a focused
-  `codex/<feature>` topic branch.
-- Merge every change through a pull request into protected `main` after the
-  required build-and-test gate passes and review conversations are resolved.
-- Protected `main` requires linear history and rejects force pushes and
-  deletion. Formal approving reviews remain optional for the single-maintainer
-  workflow.
+- Follow the [development workflow](development-workflow.md). Start from
+  synchronized `Development1` on a focused `codex/<feature>` topic branch.
+  Return each topic through a merge-commit PR into protected `Development1`.
+- Promote the complete `Development1` snapshot through a squash pull request
+  into protected `main`, the default branch and sole release source. Sync
+  `main` back through a merge-commit PR into `Development1` after every promotion.
+- Both branches require passing CI and resolved conversations. They reject
+  force pushes and deletion. Formal approval is optional. Keep `main` linear.
 - Release publication is a manually dispatched GitHub workflow. It defaults to
   a dry run and its publication job is guarded by the `production` environment.
 - The workflow creates the annotated tag only after the candidate and final
@@ -62,11 +62,12 @@ just release-notes-check docs/release-checklist-X.Y.Z.json
 
 ## Candidate Preparation
 
-1. Confirm the topic branch is based on current protected `main`, the working
+1. Confirm the topic branch is based on current protected `Development1`, the working
    tree contains only intended changes, and the latest release/versionCode are
    understood.
 2. Align the next plain release version and increment Android `versionCode`.
-3. Complete and validate the release notes and schema 3 checklist.
+3. Validate the release notes and prepare the schema 3 checklist. Leave
+   `merged-to-main` pending until the candidate has reached main.
 4. Run release gates serially. Do not overlap heavy Gradle processes:
 
 ```sh
@@ -95,11 +96,18 @@ JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home npm run
    - macOS desktop regression with real hardware
    - native macOS jDeploy installed-package smoke
    - Windows and Linux x64/ARM64 packaged-app smokes, or explicit waivers
-7. Run the pre-tag checklist and release-notes guards again, then open the
-   release-candidate pull request into protected `main`.
-8. After squash merge, wait for the exact resulting `main` commit's required
-   `Desktop, Android, lint, and release-script gates` check to pass. Publication
-   will reject any other source state.
+7. Review all candidate evidence and run the release-notes guard. Merge the
+   candidate PR into `Development1`, then promote and sync using the
+   [development workflow](development-workflow.md). Wait for the exact
+   resulting `main` commit's required check and verify its tree.
+8. Record the promotion PR, candidate main SHA and passing check in
+   `merged-to-main` on a fresh evidence-only topic. Run the pre-tag checklist
+   and release-notes guards. Route the evidence through `Development1`,
+   promote and sync again. Verify that only the intended evidence changed
+   since the candidate. Restart candidate validation if the contents changed
+   beyond that evidence.
+9. Wait for **Desktop, Android, lint, and release-script gates** on the final
+   `main` commit. Use that exact commit for the dry run and publication.
 
 ## Dry Run And Publication
 

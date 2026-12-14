@@ -33,4 +33,6 @@ The project currently includes:
 
 ## More Information
 
+- [Development workflow](docs/development-workflow.md) — target `Development1` for contributions
+- [Release workflow](docs/release-workflow.md)
 - [SignalSlinger Partner Project](https://github.com/OpenARDF/SignalSlinger)

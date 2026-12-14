@@ -15,29 +15,34 @@ function checklistDescription(id) {
   return checklistTemplate.items.find((item) => item.id === id)?.description ?? "";
 }
 
-test("release instructions use one protected main branch", () => {
-  const releaseDocs = `${releaseWorkflow}\n${packagingWorkflow}`;
-
-  // A release must never depend on weakening the branch controls it is meant to prove
-  // or on manually copying commits between long-lived branches.
+test("development flows through the protected collector before main", () => {
+  const development = readFileSync("docs/development-workflow.md", "utf8");
+  const releaseDocs = [development, releaseWorkflow, packagingWorkflow].join("\n");
   assert.doesNotMatch(
     releaseDocs,
     /temporar(?:ily|y)\s+(?:suspend|relax|disable).*?(?:protect|required-pull-request|required-status-check)/isu,
   );
-  assert.doesNotMatch(releaseDocs, /Development1/u);
-  assert.doesNotMatch(releaseDocs, /post-release evidence topic branch/u);
-  assert.doesNotMatch(releaseDocs, /git merge --ff-only/u);
   assert.match(releaseWorkflow, /focused\s+`codex\/<feature>` topic branch/u);
-  assert.match(releaseWorkflow, /pull request into protected `main`/u);
-  assert.deepEqual(renovateConfig.baseBranchPatterns, ["main"]);
+  assert.match(releaseWorkflow, /PR into protected `Development1`/u);
+  assert.match(releaseWorkflow, /pull request\s+into protected `main`/u);
+  assert.match(development, /git merge --no-ff origin\/main/u);
+  assert.deepEqual(renovateConfig.baseBranchPatterns, ["Development1"]);
 });
 
-test("required CI exercises the release workflow policy", () => {
+test("PR routing runs in required CI and retargets trigger validation on both bases", () => {
+  for (const name of ["build-and-test", "android-native-compatibility", "linux-desktop-smoke", "windows-desktop-smoke"]) {
+    const workflow = readFileSync(`.github/workflows/${name}.yml`, "utf8");
+    assert.match(workflow, /pull_request:\n    types: \[opened, synchronize, reopened, edited\]\n    branches: \[Development1, main\]/u);
+    assert.match(workflow, /push:\n    branches: \[Development1, main\]/u);
+  }
+  assert.match(buildAndTestWorkflow, /fetch-depth: 0/u);
+  assert.match(buildAndTestWorkflow, /node scripts\/check-branch-route\.mjs pr/u);
+  assert.match(buildAndTestWorkflow, /scripts\/check-branch-route\.test\.mjs/u);
   assert.match(buildAndTestWorkflow, /scripts\/check-release-workflow\.test\.mjs/u);
 });
 
 test("release checklist ends at the protected main candidate", () => {
-  assert.match(checklistDescription("merged-to-main"), /pull request into protected main/u);
+  assert.match(checklistDescription("merged-to-main"), /Development1 .*pull request into protected main/u);
   assert.equal(checklistDescription("tag-pushed"), "");
   assert.equal(checklistDescription("final-checklist-audit"), "");
 });
