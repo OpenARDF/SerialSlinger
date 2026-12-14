@@ -33,6 +33,7 @@ The project currently includes:
 
 ## More Information
 
+- [Multiplatform roadmap](docs/multiplatform-roadmap.md)
 - [SignalSlinger Partner Project](https://github.com/OpenARDF/SignalSlinger)
 - [Development workflow](docs/development-workflow.md) — target `Development1` for contributions
 - [Release workflow](docs/release-workflow.md)
