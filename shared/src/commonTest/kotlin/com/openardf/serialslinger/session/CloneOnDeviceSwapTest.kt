@@ -1,13 +1,16 @@
 package com.openardf.serialslinger.session
 
+import com.openardf.serialslinger.model.CloneSettingsSupport
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
 import com.openardf.serialslinger.model.DeviceSettings
 import com.openardf.serialslinger.model.EventType
+import com.openardf.serialslinger.model.FoxRole
 import com.openardf.serialslinger.protocol.FirmwareCloneProtocol
 import com.openardf.serialslinger.transport.FakeDeviceTransport
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CloneOnDeviceSwapTest {
@@ -21,6 +24,71 @@ class CloneOnDeviceSwapTest {
         highFrequencyHz = 3_570_000, beaconFrequencyHz = 3_600_000,
         startTimeCompact = "261212080000", finishTimeCompact = "261212160000", daysToRun = 2,
     )
+
+    @Test
+    fun midEventClonePreservesTheSpareRoleAndOriginalTwoDayWindow() {
+        val now = "261212101405"
+        val target = transmitter(targetId, now)
+        val spare = requireNotNull(DeviceSessionController.connectAndLoad(target, setDefaultEventIfMissing = false).state.snapshot)
+        val source = template.copy(foxRole = FoxRole.CLASSIC_1)
+        val settings = CloneSettingsSupport.buildEditableSettings(spare.settings, source, spare.capabilities)
+            .toValidatedDeviceSettings()
+        assertEquals(FoxRole.CLASSIC_3, settings.foxRole)
+        assertTrue(DeviceSessionController.confirmCloneTarget(target, spare, spare, "USB", source, true) { message ->
+            assertNoCloneWrites(target)
+            assertTrue(message.contains("0.1 V"))
+            assertTrue(message.contains("event is in progress"))
+            true
+        })
+        val result = FirmwareCloneSession.cloneFromTemplate(target, settings, { now })
+        assertTrue(result.succeeded, result.failureMessage)
+        val commands = result.commandsSent
+        assertEquals(listOf("GO 0"), commands.filter { it.startsWith("GO ") })
+        assertTrue(commands.indexOf("GO 0") < commands.indexOf("MAS P"))
+        assertFalse(commands.any { it.startsWith("FOX ") })
+        assertEquals(
+            listOf(
+                "CLK T ${FirmwareCloneProtocol.firmwareEpochFromCompact(now)}",
+                "CLK S ${FirmwareCloneProtocol.firmwareEpochFromCompact("261212080000")}",
+                "CLK F ${FirmwareCloneProtocol.firmwareEpochFromCompact("261212160000")}",
+                "CLK D 2",
+            ),
+            commands.filter { it.startsWith("CLK ") },
+        )
+    }
+
+    @Test
+    fun incompleteFrequencyOrUnsupportedDayCountStopsBeforeTheHandshake() {
+        val target = transmitter(targetId)
+        val spare = requireNotNull(DeviceSessionController.connectAndLoad(target, setDefaultEventIfMissing = false).state.snapshot)
+        for (incomplete in listOf(
+            spare.copy(settings = spare.settings.copy(defaultFrequencyHz = 0L)),
+            spare.copy(capabilities = spare.capabilities.copy(supportsDaysToRun = false)),
+        )) {
+            assertFailsWith<IllegalStateException> {
+                DeviceSessionController.confirmCloneTarget(target, spare, incomplete, "USB", template, true) { true }
+            }
+        }
+        assertNoCloneWrites(target)
+    }
+
+    @Test
+    fun decliningPowerOrSwappingDuringConfirmationPreventsEvenTheStopCommand() {
+        val target = transmitter(targetId)
+        val spare = requireNotNull(DeviceSessionController.connectAndLoad(target, setDefaultEventIfMissing = false).state.snapshot)
+        assertFalse(DeviceSessionController.confirmCloneTarget(target, spare, spare, "USB", template, true) { false })
+        assertNoCloneWrites(target)
+
+        // The selected settings still match, but the next INF will come from another unit.
+        val swapped = transmitter(otherId)
+        assertFailsWith<DeviceIdentityCheckException> {
+            DeviceSessionController.confirmCloneTarget(swapped, spare, spare, "USB", template, true) {
+                assertTrue(swapped.sentCommands.isEmpty())
+                true
+            }
+        }
+        assertNoCloneWrites(swapped)
+    }
 
     @Test
     fun sameAdapterReplacementOnlyReadsUntilTheOperatorRequestsAClone() {
@@ -105,13 +173,16 @@ class CloneOnDeviceSwapTest {
         assertTrue(writes.isEmpty(), "Unexpected writes during swap: $writes")
     }
 
-    private fun transmitter(uid: String): FakeDeviceTransport {
-        val plan = FirmwareCloneProtocol.buildPlan(template, clock)
+    private fun transmitter(uid: String, cloneTime: String = clock): FakeDeviceTransport {
+        val plan = FirmwareCloneProtocol.buildPlan(template, cloneTime)
         return FakeDeviceTransport(
             mapOf(
                 "VER" to listOf("* SignalSlinger 80m Radio Orienteering Transmitter", "* SW Ver: 2.1.0 HW Build: 3.4"),
                 "INF" to identity(uid),
                 "EVT" to listOf("* Event:None Set"),
+                "FRE" to listOf("* FRE=3550.0 kHz"),
+                "FOX" to listOf("""* Fox:Classic Fox 3 "MOS""""),
+                "BAT" to listOf("* Ext. Bat =0.1 Volts"),
                 "CLK" to listOf("* Time:not set", "* Start:Sat 17-Oct-2026 09:00:00", "* Finish:Sat 17-Oct-2026 17:00:00"),
                 "MAS P" to listOf("MAS S"),
             ) + plan.steps.associate { step -> step.command to listOf(step.expectedReply) },

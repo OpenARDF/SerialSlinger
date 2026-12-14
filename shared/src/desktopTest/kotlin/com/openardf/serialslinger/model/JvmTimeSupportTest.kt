@@ -1,11 +1,29 @@
 package com.openardf.serialslinger.model
 
+import com.openardf.serialslinger.session.SerialTraceDirection
+import com.openardf.serialslinger.session.SerialTraceEntry
+import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class JvmTimeSupportTest {
+    @Test
+    fun clockAnchorUsesFinalReadbackQueryAndIgnoresWritesAndEchoes() {
+        val writes = listOf(
+            SerialTraceEntry(1L, SerialTraceDirection.TX, "CLK T 1797192737"),
+            SerialTraceEntry(2L, SerialTraceDirection.RX, "CLK"),
+        )
+        assertEquals(null, JvmTimeSupport.clockSampleTime(writes))
+        val trace = writes + listOf(
+            SerialTraceEntry(50L, SerialTraceDirection.TX, "CLK"),
+            SerialTraceEntry(2000L, SerialTraceDirection.TX, "CLK"),
+            SerialTraceEntry(9000L, SerialTraceDirection.TX, "BAT"),
+        )
+        assertEquals(2000L, JvmTimeSupport.clockSampleTime(trace)?.atZone(ZoneId.systemDefault())?.toInstant()?.toEpochMilli())
+    }
+
     @Test
     fun `scheduling fields are editable when device time is valid`() {
         assertTrue(

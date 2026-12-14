@@ -7,6 +7,7 @@ import com.openardf.serialslinger.model.DeviceSnapshot
 import com.openardf.serialslinger.model.EditableDeviceSettings
 import com.openardf.serialslinger.model.EventType
 import com.openardf.serialslinger.model.SettingKey
+import com.openardf.serialslinger.model.TargetPowerConfirmation
 import com.openardf.serialslinger.model.WritePlan
 import com.openardf.serialslinger.platform.platformCurrentTimeMillis
 import com.openardf.serialslinger.platform.platformSleep
@@ -243,6 +244,30 @@ object DeviceSessionController {
             onIncompleteRead(2, failure)
             throw failure
         }
+    }
+
+    fun confirmCloneTarget(
+        transport: DeviceTransport,
+        expected: DeviceSnapshot,
+        refreshed: DeviceSnapshot,
+        port: String,
+        template: DeviceSettings,
+        eventInProgress: Boolean,
+        confirmPower: ((String) -> Boolean)?,
+    ): Boolean {
+        // Show only the selected unit's report. The adapter can stay connected during a swap
+        // while the operator decides, so probe again immediately before GO 0, outside MAS.
+        verifyCloneTarget(transport, expected, refreshed, port, beforeWrite = false)
+        check(refreshed.capabilities.supportsScheduling && (template.daysToRun == 1 || refreshed.capabilities.supportsDaysToRun)) {
+            "This target cannot preserve the saved schedule. Clone cancelled before writing."
+        }
+        // MAS sends FRE X from the spare. A missed FRE reply otherwise becomes a zero write.
+        check(!refreshed.capabilities.supportsFrequencyProfiles || refreshed.settings.defaultFrequencyHz > 0L) {
+            "The target did not report its frequency. Reload the attached device and select Clone again."
+        }
+        if (!TargetPowerConfirmation.confirmClone(refreshed, template, eventInProgress, confirmPower)) return false
+        verifyCloneTarget(transport, expected, refreshed, port)
+        return true
     }
 
     fun verifyCloneTarget(
@@ -933,7 +958,7 @@ object DeviceSessionController {
         }
     }
 
-    private fun extractObservedSettingKeys(lines: List<String>): Set<SettingKey> {
+    internal fun extractObservedSettingKeys(lines: List<String>): Set<SettingKey> {
         return buildSet {
             for (line in lines) {
                 val update = SignalSlingerProtocolCodec.parseReportLine(line) ?: continue
@@ -972,7 +997,7 @@ object DeviceSessionController {
         }
     }
 
-    private fun buildVerifications(
+    internal fun buildVerifications(
         writePlan: WritePlan,
         expectedSettings: DeviceSettings,
         actualSettings: DeviceSettings,

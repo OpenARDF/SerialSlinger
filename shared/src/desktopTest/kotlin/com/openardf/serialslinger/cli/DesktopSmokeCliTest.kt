@@ -9,8 +9,18 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class DesktopSmokeCliTest {
+    @Test
+    fun smokeCloneRequiresAnExplicitAnswerEvenWithClosedStandardInput() {
+        assertFalse(confirmSmokeClonePower("Power check") { null })
+        assertFalse(confirmSmokeClonePower("Power check") { "" })
+        assertFalse(confirmSmokeClonePower("Power check") { "no" })
+        assertTrue(confirmSmokeClonePower("Power check") { "YES" })
+    }
+
     @Test
     fun parsesListCommand() {
         val command = DesktopSmokeCliParser.parse(arrayOf("list"))

@@ -2,6 +2,7 @@ package com.openardf.serialslinger.session
 
 import com.openardf.serialslinger.model.DeviceSettings
 import com.openardf.serialslinger.platform.platformCurrentTimeMillis
+import com.openardf.serialslinger.platform.platformSleep
 import com.openardf.serialslinger.protocol.FirmwareClonePlan
 import com.openardf.serialslinger.protocol.FirmwareCloneProtocol
 import com.openardf.serialslinger.transport.DeviceTransport
@@ -29,6 +30,22 @@ object FirmwareCloneSession {
     private const val StartAttempts = 4
     private const val CloneReplyReadAttempts = 3
     private const val CloneSessionAttempts = 3
+
+    // GO 0 can produce delayed status lines. Drain those before the MAS handshake
+    // on every hardware path, including same-device schedule edits.
+    fun waitForPreCloneStop(transport: DeviceTransport): List<String> {
+        val lines = mutableListOf<String>()
+        val deadline = platformCurrentTimeMillis() + 1_500L
+        while (platformCurrentTimeMillis() < deadline) {
+            val response = transport.readAvailableLines()
+            if (response.isEmpty() && lines.isNotEmpty()) break
+            lines += response
+            settle()
+        }
+        return lines
+    }
+
+    fun settle() = platformSleep(100L)
 
     fun cloneFromTemplate(
         transport: DeviceTransport,

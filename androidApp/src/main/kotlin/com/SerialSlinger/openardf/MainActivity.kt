@@ -69,6 +69,7 @@ import com.openardf.serialslinger.model.DeviceCapabilities
 import com.openardf.serialslinger.model.ChampionshipSettingsSupport
 import com.openardf.serialslinger.model.CloneWorkflowPresentation
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
+import com.openardf.serialslinger.model.TargetPowerConfirmation
 import com.openardf.serialslinger.model.ConnectionState
 import com.openardf.serialslinger.model.DeviceInfo
 import com.openardf.serialslinger.model.DeviceSnapshot
@@ -88,6 +89,7 @@ import com.openardf.serialslinger.model.FoxRole
 import com.openardf.serialslinger.model.JvmTimeSupport
 import com.openardf.serialslinger.model.MultiDayDurationGuardChoice
 import com.openardf.serialslinger.model.MultiDayDurationGuardOption
+import com.openardf.serialslinger.model.PastStartSchedule
 import com.openardf.serialslinger.model.ScheduleSubmitSupport
 import com.openardf.serialslinger.model.SchedulePresentation
 import com.openardf.serialslinger.model.ScheduleDurationGuardSupport
@@ -236,6 +238,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     private var previewUnlockStep: Int = 0
     private var previewUnlockStartedAtMillis: Long = 0L
     private var lastAutomaticDeviceTimeSyncAtMillis: Long = 0L
+    private var powerDialog: AlertDialog? = null
+    private var cloneClockDialog: AlertDialog? = null
+    private var activityResumed = false
+    private var declinedClockTarget: Pair<AndroidConnectionTarget?, String?>? = null
     private var lastConnectedDeviceIdentityCheckAtMillis: Long = 0L
     private var lastAutomaticFirmwareOfferSnapshotKey: String? = null
     private var lastConnectedProductName: String? = null
@@ -441,6 +447,8 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        if (BuildConfig.DEBUG) AndroidDebugCommandReceiver.clockPowerPrompt = ::confirmClockPower
         enterImmersiveFullScreen()
         AndroidSessionController.addListener(refreshListener)
         scheduleAutoDetect(delayMs = 0L)
@@ -450,6 +458,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     }
 
     override fun onPause() {
+        activityResumed = false
+        if (BuildConfig.DEBUG) AndroidDebugCommandReceiver.clockPowerPrompt = null
+        powerDialog?.dismiss()
+        cloneClockDialog?.dismiss()
         autoDetectGeneration += 1
         autoDetectHandler.removeCallbacksAndMessages(null)
         clockDisplayHandler.removeCallbacksAndMessages(null)
@@ -1305,6 +1317,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
 
         val schedulingCurrentTimeCompact = displayedDeviceTimeCompactForUi() ?: timedEventSettings.currentTimeCompact
         val schedulingFieldsEditable = JvmTimeSupport.areSchedulingFieldsEditable(schedulingCurrentTimeCompact)
+        val allowPastStart = PastStartSchedule.supported(snapshot)
+        val canEditRunningSchedule = allowPastStart && PastStartSchedule.hasRemainingSchedule(
+            timedEventSettings.copy(currentTimeCompact = schedulingCurrentTimeCompact),
+        )
 
         lateinit var startTimeField: EditText
         lateinit var finishTimeField: EditText
@@ -1409,6 +1425,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                     pickValidatedStartTime(
                         initialValue = startTimeField.text.toString(),
                         currentTimeCompact = schedulingCurrentTimeCompact,
+                        allowPastStart = allowPastStart,
                         onCanceled = {
                             startTimeField.setText(originalStartTimeText)
                         },
@@ -1427,7 +1444,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                             currentFinishTimeCompact = currentDurationFinishTime,
                             proposedStartTimeCompact = normalizedStartTime,
                             onCancel = {
-                                startTimeField.setText(formattedTimestamp)
+                                startTimeField.setText(originalStartTimeText)
                             },
                         ) { choice ->
                             if (choice.disablesEvent) {
@@ -1440,7 +1457,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                 currentDaysToRun = timedEventSettings.daysToRun,
                                 proposedDuration = chosenDuration,
                                 onCancel = {
-                                    startTimeField.setText(formattedTimestamp)
+                                    startTimeField.setText(originalStartTimeText)
                                 },
                             ) { requestedDaysToRun, effectiveDuration ->
                                 clearRelativeScheduleDisplayOverrides()
@@ -1494,10 +1511,10 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         val finishTimeEditable =
             schedulingFieldsEditable &&
-                JvmTimeSupport.isFinishTimeEditable(
+                (canEditRunningSchedule || JvmTimeSupport.isFinishTimeEditable(
                     startTimeCompact = timedEventSettings.startTimeCompact,
                     currentTimeCompact = schedulingCurrentTimeCompact,
-                )
+                ))
 
         finishTimeField =
             if (scheduleTimeInputMode == AndroidScheduleTimeInputMode.RELATIVE) {
@@ -1559,6 +1576,9 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                             daysToRun = requestedDaysToRun,
                                         )
                                     }
+                                } else if (canEditRunningSchedule && effectiveFinishCompact != null) {
+                                    // Resolve the relative choice against the original first-day anchor.
+                                    runFinishTimeSubmitOrPreviewAllowed(effectiveFinishCompact, requestedDaysToRun)
                                 } else {
                                     AndroidSessionController.runRelativeFinishTimeSubmit(
                                         context = applicationContext,
@@ -2730,6 +2750,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         AndroidSessionController.runCurrentTimeSubmit(
             context = applicationContext,
             currentTimeInput = currentTimeInput,
+            confirmPower = ::confirmClockPower,
         )
     }
 
@@ -2743,7 +2764,42 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         if (AndroidSessionController.snapshotUiState().currentTimeSyncInFlight) {
             return
         }
-        AndroidSessionController.runCurrentTimeSystemSync(context = applicationContext)
+        AndroidSessionController.runCurrentTimeSystemSync(context = applicationContext, confirmPower = ::confirmClockPower)
+    }
+
+    private fun confirmPastStart(message: String): Boolean =
+        confirmTargetPower(message, getString(R.string.apply_schedule), PastStartSchedule.title)
+
+    private fun confirmClockPower(message: String): Boolean =
+        confirmTargetPower(message, getString(R.string.set_clock))
+
+    // Called only by serial workers. Dismissal (including activity pause) releases the
+    // waiting worker without granting permission or opening a second serial session.
+    private fun confirmTargetPower(message: String, action: String, title: String = TargetPowerConfirmation.title): Boolean {
+        val latch = CountDownLatch(1)
+        var confirmed = false
+        runOnUiThread {
+            if (!activityResumed || isFinishing || isDestroyed || powerDialog != null) {
+                latch.countDown()
+                return@runOnUiThread
+            }
+            val state = AndroidSessionController.snapshotUiState()
+            val target = state.latestLoadedTarget to state.sessionViewState?.state?.snapshot?.info?.deviceUniqueId
+            powerDialog = AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setNegativeButton(R.string.action_cancel, null)
+                .setPositiveButton(action) { _, _ -> confirmed = true }
+                .setOnDismissListener {
+                    powerDialog = null
+                    // A cancellation must not be followed by an automatic clock write or prompt.
+                    declinedClockTarget = if (confirmed) null else target
+                    latch.countDown()
+                }
+                .showLogged(title)
+        }
+        latch.await()
+        return confirmed
     }
 
     private fun maybeTriggerAutomaticDeviceTimeSync() {
@@ -2752,9 +2808,14 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         val uiState = AndroidSessionController.snapshotUiState()
         val snapshot = uiState.sessionViewState?.state?.snapshot
-        if (uiState.currentTimeSyncInFlight || uiState.replacementReloadInProgress || snapshot?.capabilities?.supportsScheduling != true) {
+        if (snapshot == null) {
+            declinedClockTarget = null
             return
         }
+        if (uiState.currentTimeSyncInFlight || uiState.replacementReloadInProgress || uiState.probeInFlight ||
+            uiState.scheduleDerivedDataPending || uiState.firmwareUpdateProgress != null || !snapshot.capabilities.supportsScheduling ||
+            powerDialog != null || cloneClockDialog != null || declinedClockTarget == (uiState.latestLoadedTarget to snapshot.info.deviceUniqueId)
+        ) return
         val currentTimeNotSet = snapshot.settings.currentTimeCompact == null
         val phaseExcessive =
             uiState.clockPhaseErrorMillis?.let { abs(it) > AndroidSessionController.CLOCK_PHASE_WARNING_THRESHOLD_MILLIS } == true
@@ -2769,6 +2830,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         AndroidSessionController.runCurrentTimeSystemSync(
             context = applicationContext,
             source = "automatic-device-time-setting",
+            confirmPower = ::confirmClockPower,
         )
     }
 
@@ -2942,6 +3004,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         AndroidSessionController.runStartTimeSubmit(
             context = applicationContext,
+            confirmPastStart = ::confirmPastStart,
             startTimeInput = startTimeInput,
             defaultEventLengthMinutes = defaultEventLengthMinutes,
             requestedFinishTimeInput = requestedFinishTimeInput,
@@ -2973,6 +3036,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         AndroidSessionController.runFinishTimeSubmit(
             context = applicationContext,
+            confirmPastStart = ::confirmPastStart,
             finishTimeInput = finishTimeInput,
             requestedDaysToRun = requestedDaysToRun,
         )
@@ -3005,6 +3069,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         AndroidSessionController.runEventDurationSubmit(
             context = applicationContext,
+            confirmPastStart = ::confirmPastStart,
             requestedDuration = requestedDuration,
             requestedDaysToRun = requestedDaysToRun,
         )
@@ -3034,6 +3099,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
         }
         AndroidSessionController.runDaysToRunSubmit(
             context = applicationContext,
+            confirmPastStart = ::confirmPastStart,
             daysToRunText = daysToRun.toString(),
             requestedFinishTimeInput = requestedFinishTimeInput,
         )
@@ -5197,6 +5263,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             recoverAlreadyWaiting = recoverAlreadyWaiting,
             requestedVersion = requestedVersion,
             manualTimeUpdatingEnabled = deviceTimeSetMode == AndroidDeviceTimeSetMode.MANUAL,
+            confirmPower = ::confirmClockPower,
             confirmResidentFallback = ::confirmResidentSignalSlingerUpdate,
             confirmRecoveryFallback = ::confirmSignalSlingerRecoveryUpdate,
             confirmHardwareMismatch = ::confirmSignalSlingerHardwarePackageMismatch,
@@ -5500,6 +5567,8 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             overrideBoard = null,
             recoverAlreadyWaiting = false,
             requestedVersion = null,
+            manualTimeUpdatingEnabled = deviceTimeSetMode == AndroidDeviceTimeSetMode.MANUAL,
+            confirmPower = ::confirmClockPower,
             confirmResidentFallback = { _, _, _ -> true },
         ) { result ->
             result.exceptionOrNull()?.let { error ->
@@ -7176,6 +7245,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
     private fun pickValidatedStartTime(
         initialValue: String,
         currentTimeCompact: String?,
+        allowPastStart: Boolean,
         onCanceled: () -> Unit,
         onAdjustedToMinimum: (String) -> Unit,
         onSelected: (String) -> Unit,
@@ -7191,6 +7261,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                 JvmTimeSupport.normalizeStartTimeForChange(
                     startTimeCompact = selectedCompact,
                     currentTimeCompact = currentTimeCompact,
+                    allowPastStart = allowPastStart,
                     stepMinutes = 5,
                 )
             } catch (exception: Exception) {
@@ -7211,6 +7282,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                         pickValidatedStartTime(
                             initialValue = normalizedDisplay,
                             currentTimeCompact = currentTimeCompact,
+                            allowPastStart = allowPastStart,
                             onCanceled = onCanceled,
                             onAdjustedToMinimum = onAdjustedToMinimum,
                             onSelected = onSelected,
@@ -8033,6 +8105,7 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             return
         }
 
+        val isSignalSlinger = selectedSnapshot.info.productName.equals("SignalSlinger", ignoreCase = true)
         val phaseSummary = uiState.clockPhaseErrorMillis?.let(JvmTimeSupport::formatSignedDurationMillis) ?: "unavailable"
         val padding = (16 * resources.displayMetrics.density).toInt()
         val buttonSpacing = (8 * resources.displayMetrics.density).toInt()
@@ -8070,13 +8143,18 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                                 text = getString(R.string.clone_sync_then_continue)
                                 setOnClickListener {
                                     dialog.dismiss()
-                                    AndroidSessionController.runCurrentTimeSystemSync(
-                                        context = applicationContext,
-                                        requestedDeviceName = requestedDeviceName,
-                                        selectedSnapshot = selectedSnapshot,
-                                    ) { result ->
-                                        if (result.isSuccess) {
-                                            runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
+                                    if (isSignalSlinger) {
+                                        // The firmware clone writes the clock after the target power check and GO 0.
+                                        runCloneWithStatusModal(requestedDeviceName, selectedSnapshot, syncClockToSystem = true)
+                                    } else {
+                                        AndroidSessionController.runCurrentTimeSystemSync(
+                                            context = applicationContext,
+                                            requestedDeviceName = requestedDeviceName,
+                                            selectedSnapshot = selectedSnapshot,
+                                        ) { result ->
+                                            if (result.isSuccess) {
+                                                runCloneWithStatusModal(requestedDeviceName, selectedSnapshot)
+                                            }
                                         }
                                     }
                                 }
@@ -8109,10 +8187,17 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
                 .setTitle("Device Time Warning")
                 .setView(scrollView)
                 .create()
+        // Defer automatic sync until the operator chooses which clock to clone.
+        cloneClockDialog = dialog
+        dialog.setOnDismissListener { cloneClockDialog = null }
         dialog.showLogged("Device Time Warning")
     }
 
-    private fun runCloneWithStatusModal(requestedDeviceName: String?, selectedSnapshot: DeviceSnapshot) {
+    private fun runCloneWithStatusModal(
+        requestedDeviceName: String?,
+        selectedSnapshot: DeviceSnapshot,
+        syncClockToSystem: Boolean = false,
+    ) {
         val padding = (20 * resources.displayMetrics.density).toInt()
         val spacing = (12 * resources.displayMetrics.density).toInt()
         var userDismissed = false
@@ -8155,11 +8240,16 @@ private fun RelativeTimeSelection.toSharedSelection(): RelativeScheduleSelection
             selectedSnapshot = selectedSnapshot,
             context = applicationContext,
             requestedDeviceName = requestedDeviceName,
+            syncClockToSystem = syncClockToSystem,
+            confirmPower = { message -> confirmTargetPower(message, getString(R.string.clone_continue)) },
         ) { result ->
             if (!userDismissed && dialog.isShowing) {
                 dialog.dismiss()
             }
-            result.exceptionOrNull()?.message?.let { message ->
+            val failure = result.exceptionOrNull()
+            if (isFinishing || isDestroyed) return@runCloneTimedEventSettings
+            if (failure is ClonePowerDeclined) return@runCloneTimedEventSettings
+            failure?.message?.let { message ->
                 val title = if (message.startsWith("Clone cancelled")) "Clone Cancelled" else "Clone Failed"
                 AlertDialog.Builder(this)
                     .setTitle(title)

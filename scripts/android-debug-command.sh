@@ -30,7 +30,7 @@ Usage:
   ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-current-frequency <value>
   ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-frequency-bank <1|2|3|B> <value>
   ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-pattern-text <value>
-  ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-current-time <value>
+  ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-current-time <value|system>
   ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-start-time <value>
   ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-finish-time <value>
   ./scripts/android-debug-command.sh [--serial <adb-serial>] [--device-name <usb-device-name>] set-days-to-run <value>

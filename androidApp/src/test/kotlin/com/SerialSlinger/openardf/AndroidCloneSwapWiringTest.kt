@@ -10,6 +10,19 @@ import kotlin.test.assertTrue
 
 class AndroidCloneSwapWiringTest {
     @Test
+    fun debugClockEditsUseTheForegroundPowerDialog() {
+        val source = File(System.getProperty("serialslinger.repoRoot"), "androidApp/src/main/kotlin/com/SerialSlinger/openardf")
+        val activity = source.resolve("MainActivity.kt").readText()
+        val receiver = source.resolve("AndroidDebugCommandReceiver.kt").readText()
+        val clockEdit = receiver.substringAfter("ACTION_SET_CURRENT_TIME ->").substringBefore("ACTION_SET_START_TIME ->")
+        assertEquals(2, Regex("confirmPower = clockPowerPrompt").findAll(clockEdit).count())
+        assertTrue(activity.substringAfter("override fun onResume()").substringBefore("override fun onPause()")
+            .contains("AndroidDebugCommandReceiver.clockPowerPrompt = ::confirmClockPower"))
+        assertTrue(activity.substringAfter("override fun onPause()").substringBefore("override fun onDestroy()")
+            .contains("AndroidDebugCommandReceiver.clockPowerPrompt = null"))
+    }
+
+    @Test
     fun theAndroidCloneButtonOwnsTheOnlyOperatorPathToCloneWrites() {
         val source = File(System.getProperty("serialslinger.repoRoot"), "androidApp/src/main/kotlin/com/SerialSlinger/openardf")
         val activity = source.resolve("MainActivity.kt").readText()
@@ -24,7 +37,18 @@ class AndroidCloneSwapWiringTest {
         assertTrue(activity.substringAfter("private fun runCloneWithStatusModal(").contains("selectedSnapshot = selectedSnapshot"))
         assertEquals(1, Regex("""\brunCloneTimedEventSettings\(""").findAll(controller).count())
         assertEquals(1, Regex("""FirmwareCloneSession\.cloneFromTemplate\(""").findAll(controller).count())
-        assertTrue(controller.contains("DeviceSessionController.verifyCloneTarget(transport, expectedSnapshot, targetSnapshot"))
+        val beforeClone = controller.substringAfter("val confirmed = DeviceSessionController.confirmCloneTarget(")
+            .substringBefore("FirmwareCloneSession.cloneFromTemplate(")
+        assertTrue(beforeClone.contains("if (!confirmed) throw ClonePowerDeclined()"))
+        assertTrue(activity.contains("confirmPower = { message -> confirmTargetPower("))
+        val clockChoice = activity.substringAfter("private fun maybeRunCloneWithClockWarning(").substringAfter("if (isSignalSlinger) {")
+            .substringBefore("} else {")
+        assertTrue(clockChoice.contains("syncClockToSystem = true"))
+        assertFalse(clockChoice.contains("runCurrentTimeSystemSync("))
+        for (operation in listOf("runCurrentTimeSystemSync", "runCurrentTimeSubmit")) {
+            val preflight = controller.substringAfter("fun $operation(").substringBefore("val result = runWithResolvedTransport(")
+            assertTrue(preflight.contains("if (!allowClockWrite("))
+        }
         assertTrue(controller.contains("DeviceSessionController.reloadReplacementSettings("))
 
         val rendering = activity.substringAfter("private fun renderContent(").substringBefore("val mainRow = tabletRow()")

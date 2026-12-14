@@ -19,6 +19,14 @@ class DesktopCloneSwapWiringTest {
         assertTrue(app.contains("submitButton.addActionListener { loadedSnapshot?.let { cloneTimedEventSettings(it) } }"))
         assertTrue(app.contains("cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true)"))
         assertEquals(1, Regex("""FirmwareCloneSession\.cloneFromTemplate\(""").findAll(app).count())
+        val beforeClone = app.substringAfter("val confirmed = DeviceSessionController.confirmCloneTarget(")
+            .substringBefore("FirmwareCloneSession.cloneFromTemplate(")
+        assertTrue(beforeClone.contains("confirmTargetPower(message,"))
+        assertTrue(beforeClone.substringAfter("if (!confirmed)").contains("return@runInBackground"))
+        for (operation in listOf("syncDeviceTimeToSystem", "setDeviceTimeToSelection")) {
+            val preflight = app.substringAfter("private fun $operation(").substringBefore("runInBackground(")
+            assertTrue(preflight.contains("if (!confirmClockPower(snapshot, transport))"))
+        }
         assertTrue(app.contains("DeviceSessionController.verifyCloneTarget("))
         assertTrue(app.contains("replacementIdentity = observedIdentity"))
         assertTrue(app.contains("DeviceSessionController.reloadReplacementSettings("))

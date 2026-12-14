@@ -1,10 +1,32 @@
 package com.openardf.serialslinger.model
 
+import java.time.Duration
+import java.time.LocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CloneTemplateEligibilityTest {
+    @Test
+    fun midEventTemplateRemainsEligibleThroughTheSecondDayOnTheChosenClock() {
+        val settings = sampleSettings().copy(
+            startTimeCompact = "261212080000", finishTimeCompact = "261212160000",
+            currentTimeCompact = "261212101405", daysToRun = 2,
+        )
+        assertTrue(CloneTemplateEligibility.hasCompleteTimedEventSettings(settings, 2, "SignalSlinger"))
+        val clock = CloneClock()
+        val firstDay = LocalDateTime.of(2026, 12, 12, 10, 14, 5)
+        assertTrue(clock.eventInProgress(settings, now = firstDay))
+        assertFalse(CloneClock(Duration.ofHours(-3)).eventInProgress(settings, now = firstDay))
+        // CloneClock forecasts the next whole second used for the firmware write.
+        val beforeFinish = LocalDateTime.of(2026, 12, 12, 15, 59, 59)
+        assertFalse(clock.eventInProgress(settings, now = beforeFinish))
+        assertTrue(clock.eventInProgress(settings, now = LocalDateTime.of(2026, 12, 13, 7, 59, 59)))
+        assertTrue(clock.eventInProgress(settings, now = firstDay.plusDays(1)))
+        assertFalse(clock.eventInProgress(settings, now = beforeFinish.plusDays(1)))
+        assertFalse(clock.eventInProgress(settings, now = firstDay.plusDays(2)))
+    }
+
     @Test
     fun arduconTemplateDoesNotRequireUnsupportedTemplateFields() {
         assertTrue(
