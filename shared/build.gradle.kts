@@ -148,6 +148,8 @@ tasks.register<JavaExec>("desktopSmokeRun") {
     dependsOn(mainCompilation.compileTaskProvider)
     classpath(mainCompilation.runtimeDependencyFiles, mainCompilation.output.allOutputs)
     mainClass.set("com.openardf.serialslinger.cli.DesktopSmokeCliKt")
+    // Forward the operator's answer to the clone power prompt. EOF cancels the write.
+    standardInput = System.`in`
 }
 
 tasks.register<JavaExec>("desktopAppRun") {
@@ -208,29 +210,21 @@ fun resolvedDesktopPackagingIcon(): File? {
     return iconFile.takeIf(File::isFile)
 }
 
-fun ensureCompatiblePackagingOs(vararg names: String) {
-    require(isCurrentOs(*names)) {
-        "This packaging task must run on ${names.joinToString(" or ")}."
+// Capture only values in task actions. Calling script methods inside doFirst or
+// doLast captures the Gradle script, which cannot be stored in the configuration cache.
+fun Exec.preparePackageOutput(outputDir: File, os: String, extension: String? = null) {
+    val compatible = isCurrentOs(os)
+    val appName = desktopAppName
+    doFirst {
+        require(compatible) { "This packaging task must run on $os." }
+        outputDir.mkdirs()
+        outputDir.listFiles()?.filter { file ->
+            file.name == "$appName.app" ||
+                (extension != null && file.name.startsWith(appName) && file.name.endsWith(extension))
+        }?.forEach { file ->
+            if (file.isDirectory) file.deleteRecursively() else file.delete()
+        }
     }
-}
-
-fun cleanGeneratedDesktopPackageOutputs(
-    outputDir: File,
-    vararg extensions: String,
-) {
-    outputDir
-        .listFiles()
-        ?.filter { file ->
-            file.name == "$desktopAppName.app" ||
-                extensions.any { extension -> file.name.startsWith(desktopAppName) && file.name.endsWith(extension) }
-        }
-        ?.forEach { file ->
-            if (file.isDirectory) {
-                file.deleteRecursively()
-            } else {
-                file.delete()
-            }
-        }
 }
 
 fun desktopPackagingBaseArgs(
@@ -283,8 +277,10 @@ tasks.register("verifyDesktopPackagingEnvironment") {
     group = "distribution"
     description = "Verifies that the current JDK includes jpackage for desktop packaging."
 
+    val jpackageFile = resolvedJpackageFile()
+    val packageVersion = desktopPackageVersion
+    val appVersion = desktopJpackageAppVersion
     doLast {
-        val jpackageFile = resolvedJpackageFile()
         require(jpackageFile.isFile) {
             "jpackage executable was not found at ${jpackageFile.absolutePath}. Use a full JDK that includes jpackage."
         }
@@ -293,8 +289,8 @@ tasks.register("verifyDesktopPackagingEnvironment") {
         }
 
         logger.lifecycle("Using jpackage at ${jpackageFile.absolutePath}")
-        logger.lifecycle("Packaging SerialSlinger version $desktopPackageVersion")
-        logger.lifecycle("Using jpackage app-version $desktopJpackageAppVersion")
+        logger.lifecycle("Packaging SerialSlinger version $packageVersion")
+        logger.lifecycle("Using jpackage app-version $appVersion")
     }
 }
 
@@ -418,11 +414,7 @@ tasks.register<Exec>("desktopAppImage") {
     val inputDir = packageInputDir.get().asFile
     val outputDir = packageOutputDir.get().asFile
 
-    doFirst {
-        ensureCompatiblePackagingOs("mac")
-        outputDir.mkdirs()
-        cleanGeneratedDesktopPackageOutputs(outputDir)
-    }
+    preparePackageOutput(outputDir, "mac")
 
     commandLine(
         *desktopPackagingBaseArgs(inputDir, outputDir).toTypedArray(),
@@ -441,11 +433,7 @@ tasks.register<Exec>("desktopDmg") {
     val inputDir = packageInputDir.get().asFile
     val outputDir = packageOutputDir.get().asFile
 
-    doFirst {
-        ensureCompatiblePackagingOs("mac")
-        outputDir.mkdirs()
-        cleanGeneratedDesktopPackageOutputs(outputDir, ".dmg")
-    }
+    preparePackageOutput(outputDir, "mac", ".dmg")
 
     commandLine(
         *desktopPackagingBaseArgs(inputDir, outputDir).toTypedArray(),
@@ -464,11 +452,7 @@ tasks.register<Exec>("desktopExe") {
     val inputDir = packageInputDir.get().asFile
     val outputDir = packageOutputDir.get().asFile
 
-    doFirst {
-        ensureCompatiblePackagingOs("windows")
-        outputDir.mkdirs()
-        cleanGeneratedDesktopPackageOutputs(outputDir, ".exe")
-    }
+    preparePackageOutput(outputDir, "windows", ".exe")
 
     commandLine(
         *desktopPackagingBaseArgs(inputDir, outputDir).toTypedArray(),
@@ -490,11 +474,7 @@ tasks.register<Exec>("desktopMsi") {
     val inputDir = packageInputDir.get().asFile
     val outputDir = packageOutputDir.get().asFile
 
-    doFirst {
-        ensureCompatiblePackagingOs("windows")
-        outputDir.mkdirs()
-        cleanGeneratedDesktopPackageOutputs(outputDir, ".msi")
-    }
+    preparePackageOutput(outputDir, "windows", ".msi")
 
     commandLine(
         *desktopPackagingBaseArgs(inputDir, outputDir).toTypedArray(),

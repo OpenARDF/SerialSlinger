@@ -18,6 +18,8 @@ Runs a destructive Android tablet regression pass against the attached
 SignalSlinger. The pass starts from normal mode by clearing the Android UI
 preference file, then exercises normal-mode load, setting submit, schedule,
 raw command, log, and clone paths through the debug receiver.
+Keep the tablet unlocked and respond to event and target power prompts on it,
+including during restoration. Verify external power or the dummy load first.
 EOF
 }
 
@@ -239,18 +241,17 @@ restore_original_settings() {
 	run_restore_command "restore-event-type" set-event-type "$ORIGINAL_EVENT_TYPE" || restore_failed=1
 	run_restore_command "restore-fox-role" set-fox-role "$ORIGINAL_FOX_ROLE" || restore_failed=1
 	if [[ "$ORIGINAL_START_TIME" < "$restore_time" ]]; then
-		# SignalSlinger correctly rejects a past start while its clock is current. Move the
-		# clock back only long enough to reconstruct the captured expired schedule, then
-		# restore current time even if one of the intervening writes fails.
+		# The individual CLK S command rejects past starts. Reconstruct the first
+		# day before restoring time, including when a later day is still running.
 		schedule_restore_time="$(compact_minutes_before "$ORIGINAL_START_TIME" 10)"
 		run_restore_command "restore-clock-before-expired-schedule" set-current-time "$schedule_restore_time" || restore_failed=1
 		run_restore_command "restore-start-time" set-start-time "$ORIGINAL_START_TIME" || restore_failed=1
 		run_restore_command "restore-finish-time" set-finish-time "$ORIGINAL_FINISH_TIME" || restore_failed=1
 		run_restore_command "restore-days-to-run" set-days-to-run "$ORIGINAL_DAYS_TO_RUN" || restore_failed=1
-		run_restore_command "restore-current-time" set-current-time "$restore_time" || restore_failed=1
+		run_restore_command "restore-current-time" set-current-time system || restore_failed=1
 	else
 		run_restore_command "restore-time-sequence" set-time-sequence \
-			"$restore_time" "$ORIGINAL_START_TIME" "$ORIGINAL_FINISH_TIME" "$ORIGINAL_DAYS_TO_RUN" || restore_failed=1
+			system "$ORIGINAL_START_TIME" "$ORIGINAL_FINISH_TIME" "$ORIGINAL_DAYS_TO_RUN" || restore_failed=1
 	fi
 	run_restore_command "restore-get-snapshot" get-snapshot || restore_failed=1
 
@@ -265,8 +266,11 @@ restore_original_settings() {
 		verify_snapshot_value daysToRun "$ORIGINAL_DAYS_TO_RUN" "$restored_snapshot" || restore_failed=1
 	fi
 
-	if [[ "$ORIGINAL_EVENT_ENABLED" == "true" ]]; then
-		run_restore_command "restore-event-state" raw-command "GO 1" || restore_failed=1
+	# Never re-arm the temporary test schedule after a failed restore.
+	if [[ "$restore_failed" -eq 0 && "$ORIGINAL_EVENT_ENABLED" == "true" ]]; then
+		# GO 1 starts a manual event aligned to the hour. GO 2 re-arms the
+		# programmed schedule, preserving the slot and the original finish.
+		run_restore_command "restore-event-state" raw-command "$ORIGINAL_START_COMMAND" || restore_failed=1
 	else
 		run_restore_command "restore-event-state" raw-command "GO 0" || restore_failed=1
 	fi
@@ -278,7 +282,7 @@ restore_original_settings() {
 	run_restore_command "restore-query-pattern-speed" raw-command "SPD P" || restore_failed=1
 
 	if [[ "$ORIGINAL_EVENT_ENABLED" == "true" ]]; then
-		if ! rg -q "enabled=1|User launched|Time remaining|Running forever|On the air" "$restored_event"; then
+		if ! rg -qi "enabled=1|User launched|Time remaining|Running forever|On the air|Starts in|In progress" "$restored_event"; then
 			record_fail "restore-verify-event-state" "running event not confirmed"
 			restore_failed=1
 		else
@@ -324,13 +328,32 @@ adb "${ADB_ARGS[@]}" shell am force-stop "$APP_ID" >/dev/null || true
 adb "${ADB_ARGS[@]}" shell "run-as $APP_ID rm -f shared_prefs/serialslinger_android_ui.xml" >/dev/null 2>&1 || true
 adb "${ADB_ARGS[@]}" shell am start -n "$APP_ID/$MAIN_ACTIVITY" >/dev/null
 sleep 8
-# If the attached SignalSlinger is running, normal UI mode shows an
-# event-in-progress confirmation during the startup auto-probe. Dismiss it so
-# the automated pass can continue while still exercising the normal-mode dialog.
-adb "${ADB_ARGS[@]}" shell input tap 978 588 >/dev/null || true
+# A clock or USB permission prompt can occupy the same screen position as the
+# event notice. Never tap a fixed coordinate to dismiss a startup dialog.
+echo "Choose Keep running if prompted. Review any clock power prompts on the tablet, including during restore."
 sleep 8
 
-run_step "normal-load" load_with_retry "$OUTPUT_DIR/normal-load.txt"
+# The ADB load path can send GO 0. Capture the interactive startup read before
+# that first load so a running event cannot be mistaken for a stopped one.
+for _attempt in {1..30}; do
+	if run_debug_command get-snapshot >"$OUTPUT_DIR/startup.txt" 2>&1 &&
+		grep -Eq '^eventEnabled=(true|false)$' "$OUTPUT_DIR/startup.txt"; then
+		break
+	fi
+	sleep 1
+done
+ORIGINAL_EVENT_ENABLED="$(snapshot_value eventEnabled "$OUTPUT_DIR/startup.txt")"
+if [[ "$ORIGINAL_EVENT_ENABLED" != true && "$ORIGINAL_EVENT_ENABLED" != false ]]; then
+	echo "No confirmed startup event state. Check USB access and choose Keep running before retrying." >&2
+	exit 1
+fi
+ORIGINAL_START_COMMAND="GO 2"
+if [[ "$ORIGINAL_EVENT_ENABLED" == true ]]; then
+	run_step "startup-event" run_debug_command raw-command "EVT"
+	if rg -qi 'User launched|Running forever' "$OUTPUT_DIR/startup-event.txt"; then
+		ORIGINAL_START_COMMAND="GO 1"
+	fi
+fi
 run_step "normal-clear-log" run_debug_command clear-log
 run_step "normal-get-state" run_debug_command get-state
 run_step "normal-get-snapshot" run_debug_command get-snapshot
@@ -344,13 +367,12 @@ ORIGINAL_FOX_ROLE="$(snapshot_value foxRole "$SNAPSHOT_FILE")"
 ORIGINAL_START_TIME="$(snapshot_value startTime "$SNAPSHOT_FILE")"
 ORIGINAL_FINISH_TIME="$(snapshot_value finishTime "$SNAPSHOT_FILE")"
 ORIGINAL_DAYS_TO_RUN="$(snapshot_value daysToRun "$SNAPSHOT_FILE")"
-ORIGINAL_EVENT_ENABLED="$(snapshot_value eventEnabled "$SNAPSHOT_FILE")"
 
 for required_key in \
 	ORIGINAL_STATION_ID ORIGINAL_ID_SPEED ORIGINAL_PATTERN_SPEED ORIGINAL_EVENT_TYPE \
 	ORIGINAL_FOX_ROLE ORIGINAL_START_TIME ORIGINAL_FINISH_TIME ORIGINAL_DAYS_TO_RUN \
 	ORIGINAL_EVENT_ENABLED; do
-	if [[ -z "${!required_key}" ]]; then
+	if [[ -z "${!required_key}" || "${!required_key}" == "<unknown>" ]]; then
 		echo "Could not read $required_key from $SNAPSHOT_FILE." >&2
 		exit 1
 	fi
@@ -358,6 +380,7 @@ done
 
 RESTORE_ARMED=true
 trap restore_on_exit EXIT
+run_step "normal-load" load_with_retry "$OUTPUT_DIR/normal-load.txt"
 
 REGRESSION_STATION_ID="REGTST1"
 if [ "$ORIGINAL_STATION_ID" = "$REGRESSION_STATION_ID" ]; then

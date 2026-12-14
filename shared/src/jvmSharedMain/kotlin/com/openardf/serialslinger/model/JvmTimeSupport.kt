@@ -1,7 +1,11 @@
 package com.openardf.serialslinger.model
 
+import com.openardf.serialslinger.session.SerialTraceDirection
+import com.openardf.serialslinger.session.SerialTraceEntry
 import java.time.Duration
+import java.time.Instant
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlin.math.max
@@ -22,6 +26,13 @@ data class NormalizedStartTimeSelection(
 )
 
 object JvmTimeSupport {
+    // A full readback can take several seconds. Anchor the returned device time
+    // to the last CLK query, excluding writes, echoes and unrelated commands.
+    fun clockSampleTime(trace: List<SerialTraceEntry>): LocalDateTime? {
+        val sent = trace.lastOrNull { it.direction == SerialTraceDirection.TX && it.payload == "CLK" } ?: return null
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(sent.timestampMs), ZoneId.systemDefault())
+    }
+
     private val displayTimestampFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private val textualDurationComponentPattern =
         Regex("""(\d+)\s+(day|days|hour|hours|minute|minutes|second|seconds)""", RegexOption.IGNORE_CASE)
@@ -117,6 +128,7 @@ object JvmTimeSupport {
         startTimeCompact: String?,
         currentTimeCompact: String?,
         stepMinutes: Int = 5,
+        allowPastStart: Boolean = false,
     ): NormalizedStartTimeSelection {
         val current = requireValidTimestampForWrite("Device Time", currentTimeCompact)
             ?: error("Set Device Time first before changing Start Time.")
@@ -125,6 +137,11 @@ object JvmTimeSupport {
                 startTimeCompact = null,
                 wasAdjustedToMinimum = false,
             )
+        // MAS accepts the exact anchor. Rounding a past choice up can move the slot
+        // or even turn a deliberate mid-event edit into a future start.
+        if (allowPastStart && start.isBefore(current)) {
+            return NormalizedStartTimeSelection(formatCompactTimestamp(start), wasAdjustedToMinimum = false)
+        }
         val minimumStart = minimumStartTimeBoundary(formatCompactTimestamp(current), stepMinutes = stepMinutes)
         val normalized = if (start.isBefore(minimumStart)) minimumStart else roundUpToMinuteBoundary(start, stepMinutes)
         return NormalizedStartTimeSelection(

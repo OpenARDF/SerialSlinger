@@ -31,10 +31,14 @@ import com.openardf.serialslinger.model.FIRMWARE_SETTINGS_REBOOT_VERIFICATION_AT
 import com.openardf.serialslinger.model.JvmTimeSupport
 import com.openardf.serialslinger.model.ClockPhaseSample
 import com.openardf.serialslinger.model.CloneTemplateEligibility
+import com.openardf.serialslinger.model.CloneClock
+import com.openardf.serialslinger.model.CloneSettingsSupport
+import com.openardf.serialslinger.model.TargetPowerConfirmation
 import com.openardf.serialslinger.model.CloneClockReadback
 import com.openardf.serialslinger.model.CloneDeviceIdentitySupport
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
 import com.openardf.serialslinger.model.SchedulePresentation
+import com.openardf.serialslinger.model.PastStartSchedule
 import com.openardf.serialslinger.model.ScheduleSubmitSupport
 import com.openardf.serialslinger.model.SettingKey
 import com.openardf.serialslinger.model.SettingsField
@@ -218,6 +222,8 @@ data class CloneSubmitResult(
     val possibleNewDeviceReasons: List<String> = emptyList(),
 )
 
+internal class ClonePowerDeclined : IllegalStateException("Clone cancelled before writing. Confirm target power to continue.")
+
 data class EventPauseNotice(
     val id: Long,
     val message: String,
@@ -225,6 +231,8 @@ data class EventPauseNotice(
 
 private data class ClonePreflight(
     val sessionState: DeviceSessionState?,
+    val clock: CloneClock,
+    val daysRemaining: Int?,
     val templateSettings: DeviceSettings?,
     val templateSourceDeviceUniqueId: String?,
     val target: AndroidConnectionTarget?,
@@ -264,8 +272,6 @@ object AndroidSessionController {
     private const val syncLatencySampleCount = 3
     private const val syncMaxAttempts = 2
     private const val syncVerificationSampleMax = 8
-    private const val firmwareCloneCommandSettleMs = 100L
-    private const val firmwareClonePreCloneStopMaxWaitMs = 1_500L
     private const val startupReportDrainMaxWaitMs = 2_000L
     private const val startupReportDrainReadWindowMs = 220L
     private const val startupReportDrainQuietPauseMs = 80L
@@ -595,19 +601,23 @@ object AndroidSessionController {
         requestedDeviceName: String? = null,
         requestedTarget: AndroidConnectionTarget? = null,
         source: String = "ui",
+        syncClockToSystem: Boolean = false,
+        confirmPower: ((String) -> Boolean)? = null,
         onComplete: ((Result<CloneSubmitResult>) -> Unit)? = null,
     ) {
         val clonePreflight =
             synchronized(this) {
                 ClonePreflight(
                     sessionState = latestSessionViewState?.state,
+                    clock = CloneClock(if (syncClockToSystem) Duration.ZERO else deviceTimeOffset ?: Duration.ZERO),
+                    daysRemaining = cloneTemplateDaysRemaining,
                     templateSettings = cloneTemplateSettings,
                     templateSourceDeviceUniqueId = cloneTemplateSourceDeviceUniqueId,
                     target = resolveRequestedTargetLocked(
                         requestedTarget = requestedTarget,
                         requestedDeviceName = requestedDeviceName,
                     ),
-                    busy = probeInFlight || connectedDeviceIdentityReloadInProgress || cloneInFlight,
+                    busy = probeInFlight || connectedDeviceIdentityReloadInProgress || cloneInFlight || currentTimeSyncInFlight,
                 )
             }
         val preflightError = clonePreflightError(context, clonePreflight, selectedSnapshot)
@@ -627,6 +637,7 @@ object AndroidSessionController {
         val cloneTarget = requireNotNull(clonePreflight.target)
         val templateSettings = requireNotNull(clonePreflight.templateSettings)
         val templateSourceDeviceUniqueId = clonePreflight.templateSourceDeviceUniqueId
+        val clock = clonePreflight.clock
 
         synchronized(this) {
             latestSubmitSummary = "Submitting Clone to attached device..."
@@ -678,7 +689,7 @@ object AndroidSessionController {
                         previousPhaseErrorMillis = null,
                         loadedPhaseErrorMillis = null,
                     )
-                val editable = buildCloneEditableSettings(targetSnapshot.settings, templateSettings, targetSnapshot.capabilities)
+                val editable = CloneSettingsSupport.buildEditableSettings(targetSnapshot.settings, templateSettings, targetSnapshot.capabilities)
                 val validated = editable.toValidatedDeviceSettings()
                 if (targetIsArducon && sourceIsArducon) {
                     val submitResult = DeviceSessionController.submitEdits(
@@ -740,18 +751,22 @@ object AndroidSessionController {
                         possibleNewDeviceReasons = possibleNewDeviceReasons,
                     )
                 }
-                // Firmware suppresses INF inside an active MAS transaction, including its protocol retries.
-                DeviceSessionController.verifyCloneTarget(transport, expectedSnapshot, targetSnapshot, target.label)
+                val confirmed = DeviceSessionController.confirmCloneTarget(
+                    transport, expectedSnapshot, targetSnapshot, target.label, templateSettings,
+                    eventInProgress = clock.eventInProgress(templateSettings),
+                    confirmPower = confirmPower,
+                )
+                if (!confirmed) throw ClonePowerDeclined()
                 val firmwareCloneResult =
                     FirmwareCloneSession.cloneFromTemplate(
                         transport = transport,
                         templateSettings = validated,
                         includeDaysToRun = targetSnapshot.capabilities.supportsDaysToRun,
                         includeFrequencyProfiles = targetSnapshot.capabilities.supportsFrequencyProfiles,
-                        currentTimeCompact = ::nextFirmwareCloneClockTimeCompact,
-                        afterPreCloneStop = { waitForFirmwareClonePreCloneStop(transport) },
-                        afterStartAttempt = ::waitForFirmwareCloneStartRetry,
-                        afterCommandAcknowledged = { waitForFirmwareCloneCommandSettle() },
+                        currentTimeCompact = clock::nextWriteTime,
+                        afterPreCloneStop = { FirmwareCloneSession.waitForPreCloneStop(transport) },
+                        afterStartAttempt = FirmwareCloneSession::settle,
+                        afterCommandAcknowledged = { FirmwareCloneSession.settle() },
                     )
                 cloneFailureTraceEntries = targetRefresh.traceEntries + firmwareCloneResult.traceEntries
                 if (firmwareCloneResult.succeeded) {
@@ -816,6 +831,7 @@ object AndroidSessionController {
                 }
             }
 
+            val cancelled = result.exceptionOrNull() is ClonePowerDeclined
             synchronized(this) {
                 cloneInFlight = false
                 if (result.isSuccess) {
@@ -844,6 +860,11 @@ object AndroidSessionController {
                     latestProbeSummary = "Latest load remains available above. Clone completed."
                     statusText = cloneResult.clockReadback.cloneStatus
                     statusIsError = !cloneResult.clockReadback.alignmentVerified
+                } else if (cancelled) {
+                    latestSubmitSummary = result.exceptionOrNull()?.message.orEmpty()
+                    statusText = "Clone cancelled before writing."
+                    statusIsError = false
+                    clearScheduleDerivedDataPendingLocked()
                 } else {
                     latestSubmitSummary = buildString {
                         appendLine("Clone failed.")
@@ -861,7 +882,7 @@ object AndroidSessionController {
                 success = result.isSuccess,
                 summary = synchronized(this) { latestSubmitSummary },
                 traceEntries = result.getOrNull()?.traceEntries ?: cloneFailureTraceEntries,
-                warnOnMissingTimelyReplies = result.isFailure,
+                warnOnMissingTimelyReplies = result.isFailure && !cancelled,
             )
             notifyListeners()
             onComplete?.let { callback -> mainHandler.post { callback(result) } }
@@ -944,10 +965,8 @@ object AndroidSessionController {
         }
     }
 
-    private fun settingsWithDisplayedDeviceTimeIfNeededLocked(settings: DeviceSettings): DeviceSettings {
-        if (JvmTimeSupport.normalizeCurrentTimeCompactForDisplay(settings.currentTimeCompact) != null) {
-            return settings
-        }
+    private fun scheduleSettingsLocked(settings: DeviceSettings): DeviceSettings {
+        // The loaded timestamp may be minutes old by the time a picker is confirmed.
         val displayedDeviceTimeCompact = displayedDeviceTimeCompactLocked(LocalDateTime.now())
             ?: return settings
         return settings.copy(currentTimeCompact = displayedDeviceTimeCompact)
@@ -962,7 +981,7 @@ object AndroidSessionController {
     }
 
     private fun canCloneLocked(): Boolean {
-        if (probeInFlight || connectedDeviceIdentityReloadInProgress || replacementReloadNeedsReview || cloneInFlight) {
+        if (probeInFlight || connectedDeviceIdentityReloadInProgress || replacementReloadNeedsReview || cloneInFlight || currentTimeSyncInFlight) {
             return false
         }
         val snapshot = latestSessionViewState?.state?.snapshot ?: return false
@@ -1001,13 +1020,15 @@ object AndroidSessionController {
         if (
             !CloneTemplateEligibility.hasCompleteTimedEventSettings(
                 settings = template,
-                daysRemaining = cloneTemplateDaysRemaining,
+                daysRemaining = preflight.daysRemaining,
                 productName = snapshot.info.productName,
             )
         ) {
             return IllegalStateException("Clone template is missing complete timed-event settings.")
         }
-        if (cloneTemplateEventWouldAlreadyBeRunning(template, cloneTemplateDaysRemaining)) {
+        if (snapshot.info.productName.equals("Arducon", ignoreCase = true) &&
+            preflight.clock.eventInProgress(template, preflight.daysRemaining)
+        ) {
             return IllegalStateException(
                 "Clone cancelled because the source event would already be in progress. " +
                     "Change the Start Time to a future time before cloning.",
@@ -1046,17 +1067,6 @@ object AndroidSessionController {
             ?.let(JvmTimeSupport::parseCompactTimestamp)
             ?: return null
         return Duration.between(displayedDeviceTime, systemNow).toMillis()
-    }
-
-    private fun cloneTemplateEventWouldAlreadyBeRunning(settings: DeviceSettings, daysRemaining: Int?): Boolean {
-        val cloneClock = cloneClockCompactForSystemTime(LocalDateTime.now().withNano(0).plusSeconds(1))
-        return JvmTimeSupport.isCloneScheduleAlreadyRunning(
-            startTimeCompact = settings.startTimeCompact,
-            finishTimeCompact = settings.finishTimeCompact,
-            cloneClockCompact = cloneClock,
-            daysToRun = settings.daysToRun,
-            daysRemaining = daysRemaining,
-        )
     }
 
     private fun markSignalSlingerReadInFlight() {
@@ -3379,6 +3389,7 @@ object AndroidSessionController {
         requestedFinishTimeInput: String? = null,
         requestedDeviceName: String? = null,
         source: String = "ui",
+        confirmPastStart: ((String) -> Boolean)? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val parsedDaysToRun = daysToRunText.trim().toIntOrNull()
@@ -3477,7 +3488,8 @@ object AndroidSessionController {
             ) { target, transport ->
                 resolvedTarget = target
                 val editRequest = ScheduleSubmitSupport.daysToRunEdit(
-                    currentSettings = snapshot.settings,
+                    currentSettings = synchronized(this) { scheduleSettingsLocked(snapshot.settings) },
+                    allowPastStart = PastStartSchedule.supported(snapshot),
                     requestedDaysToRun = parsedDaysToRun,
                     requestedFinishTimeCompact = normalizedRequestedFinishTime,
                 )
@@ -3498,11 +3510,8 @@ object AndroidSessionController {
                             editedValue = editRequest.finishTimeCompact,
                         ),
                     )
-                    DeviceSessionController.submitEdits(
-                        sessionState,
-                        editedSettings,
-                        transport,
-                        forceWriteKeys = editRequest.forceWriteKeys,
+                    submitSchedule(
+                        sessionState, editedSettings, transport, target.label, editRequest.forceWriteKeys, confirmPastStart,
                     )
                 }
             }
@@ -3631,11 +3640,33 @@ object AndroidSessionController {
         }
     }
 
+    // Ask on the worker before opening the serial link. runWithResolvedTransport then
+    // verifies this same snapshot, even if the operator swapped units while deciding.
+    private fun allowClockWrite(
+        snapshot: DeviceSnapshot,
+        confirmPower: ((String) -> Boolean)?,
+        onComplete: ((Result<DeviceSubmitResult>) -> Unit)?,
+    ): Boolean {
+        if (TargetPowerConfirmation.confirmClockWrite(snapshot, confirmPower)) return true
+        val message = "Clock update cancelled before writing. Confirm target power to continue."
+        synchronized(this) {
+            currentTimeSyncInFlight = false
+            clearScheduleDerivedDataPendingLocked()
+            latestSubmitSummary = message
+            statusText = message
+            statusIsError = false
+        }
+        notifyListeners()
+        onComplete?.let { callback -> mainHandler.post { callback(Result.failure(IllegalStateException(message))) } }
+        return false
+    }
+
     fun runCurrentTimeSystemSync(
         context: Context,
         requestedDeviceName: String? = null,
         source: String = "ui",
         selectedSnapshot: DeviceSnapshot? = null,
+        confirmPower: ((String) -> Boolean)? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val sessionState = synchronized(this) { latestSessionViewState?.state }
@@ -3689,6 +3720,7 @@ object AndroidSessionController {
         notifyListeners()
 
         thread(name = "serialslinger-android-current-time-sync") {
+            if (!allowClockWrite(snapshot, confirmPower, onComplete)) return@thread
             var resolvedTarget: AndroidConnectionTarget? = null
             val result = runWithResolvedTransport(
                 context = context,
@@ -3803,6 +3835,7 @@ object AndroidSessionController {
         currentTimeInput: String,
         requestedDeviceName: String? = null,
         source: String = "ui",
+        confirmPower: ((String) -> Boolean)? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val sessionState = synchronized(this) { latestSessionViewState?.state }
@@ -3858,7 +3891,6 @@ object AndroidSessionController {
             }
 
         synchronized(this) {
-            draftCurrentTime = formatDateTimeInput(normalizedCurrentTime)
             latestSubmitSummary = "Submitting Device Time update..."
             statusText = "Submitting Device Time update..."
             statusIsError = false
@@ -3867,6 +3899,8 @@ object AndroidSessionController {
         notifyListeners()
 
         thread(name = "serialslinger-android-current-time-submit") {
+            if (!allowClockWrite(snapshot, confirmPower, onComplete)) return@thread
+            synchronized(this) { draftCurrentTime = formatDateTimeInput(normalizedCurrentTime) }
             var resolvedTarget: AndroidConnectionTarget? = null
             val result = runWithResolvedTransport(
                 context = context,
@@ -3914,6 +3948,18 @@ object AndroidSessionController {
                     additionalSuccessSummaryLines = scheduleImpact?.summaryLines.orEmpty(),
                 ).also { outcome ->
                     if (outcome.viewState != null) {
+                        // A manual clock edit invalidates the offset from the last load.
+                        // Schedule validation must immediately use the new device time.
+                        val readback = result.getOrNull()
+                        if (readback != null && readback.verifications.any {
+                                it.fieldKey == SettingKey.CURRENT_TIME && it.observedInReadback
+                            }
+                        ) {
+                            applyClockDisplayAnchor(
+                                currentTimeCompact = outcome.viewState.state.snapshot?.settings?.currentTimeCompact,
+                                referenceTime = JvmTimeSupport.clockSampleTime(readback.readbackTraceEntries) ?: LocalDateTime.now(),
+                            )
+                        }
                         timeWorkflowNotice = scheduleImpact?.noticeText
                     }
                     clearScheduleDerivedDataPendingLocked()
@@ -3999,6 +4045,28 @@ object AndroidSessionController {
         )
     }
 
+    private class ScheduleDeclined : IllegalStateException("Schedule change cancelled.")
+
+    private fun submitSchedule(
+        state: DeviceSessionState,
+        edited: EditableDeviceSettings,
+        transport: DeviceTransport,
+        port: String,
+        forceWriteKeys: Set<SettingKey>,
+        confirmPastStart: ((String) -> Boolean)?,
+    ): DeviceSubmitResult {
+        val snapshot = requireNotNull(state.snapshot)
+        val proposed = edited.toValidatedDeviceSettings()
+        val now = synchronized(this) { scheduleSettingsLocked(snapshot.settings).currentTimeCompact }
+        if (!PastStartSchedule.requiresFirmwareWrite(snapshot, proposed, now)) {
+            return DeviceSessionController.submitEdits(state, edited, transport, forceWriteKeys = forceWriteKeys)
+        }
+        checkNotNull(confirmPastStart) { "Confirm the earlier start and target power in the schedule editor." }
+        return PastStartSchedule.submit(transport, snapshot, port, proposed, confirmPastStart) {
+            clearFirmwareCloneBufferedFragments(transport)
+        } ?: throw ScheduleDeclined()
+    }
+
     fun runStartTimeSubmit(
         context: Context,
         startTimeInput: String,
@@ -4007,6 +4075,7 @@ object AndroidSessionController {
         requestedDaysToRun: Int? = null,
         requestedDeviceName: String? = null,
         source: String = "ui",
+        confirmPastStart: ((String) -> Boolean)? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val sessionState = synchronized(this) { latestSessionViewState?.state }
@@ -4083,10 +4152,11 @@ object AndroidSessionController {
                                     ?: error("Finish Time must not be blank.")
                             }
                     val scheduleBaseSettings = synchronized(this) {
-                        settingsWithDisplayedDeviceTimeIfNeededLocked(snapshot.settings)
+                        scheduleSettingsLocked(snapshot.settings)
                     }
                     val editRequest = ScheduleSubmitSupport.absoluteStartEdit(
                         currentSettings = scheduleBaseSettings,
+                        allowPastStart = PastStartSchedule.supported(snapshot),
                         normalizedStartTime = normalizedStartTime,
                         requestedFinishTimeCompact = normalizedRequestedFinishTime,
                         defaultEventLengthMinutes = if (normalizedRequestedFinishTime == null) {
@@ -4116,11 +4186,8 @@ object AndroidSessionController {
                         ) { target, transport ->
                             resolvedTarget = target
                             val editedSettings = editRequest.applyTo(editableSettings)
-                            DeviceSessionController.submitEdits(
-                                sessionState,
-                                editedSettings,
-                                transport,
-                                forceWriteKeys = editRequest.forceWriteKeys,
+                            submitSchedule(
+                                sessionState, editedSettings, transport, target.label, editRequest.forceWriteKeys, confirmPastStart,
                             )
                         }
                     }
@@ -4187,6 +4254,7 @@ object AndroidSessionController {
         requestedDurationOverride: Duration? = null,
         requestedDeviceName: String? = null,
         source: String = "ui",
+        confirmPastStart: ((String) -> Boolean)? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val sessionState = synchronized(this) { latestSessionViewState?.state }
@@ -4254,12 +4322,13 @@ object AndroidSessionController {
             val result =
                 runCatching {
                     val scheduleBaseSettings = synchronized(this) {
-                        settingsWithDisplayedDeviceTimeIfNeededLocked(snapshot.settings)
+                        scheduleSettingsLocked(snapshot.settings)
                     }
                     // A duration must be resolved from the same current-time snapshot used
                     // for submission so crossing a five-minute boundary cannot shorten it.
                     val editRequest = ScheduleSubmitSupport.absoluteFinishEditWithDurationOverride(
                         currentSettings = scheduleBaseSettings,
+                        allowPastStart = PastStartSchedule.supported(snapshot),
                         normalizedFinishTime = normalizedFinishTime,
                         requestedDurationOverride = requestedDurationOverride,
                         requestedDaysToRun = requestedDaysToRun,
@@ -4282,11 +4351,8 @@ object AndroidSessionController {
                         ) { target, transport ->
                             resolvedTarget = target
                             val editedSettings = editRequest.applyTo(editableSettings)
-                            DeviceSessionController.submitEdits(
-                                sessionState,
-                                editedSettings,
-                                transport,
-                                forceWriteKeys = editRequest.forceWriteKeys,
+                            submitSchedule(
+                                sessionState, editedSettings, transport, target.label, editRequest.forceWriteKeys, confirmPastStart,
                             )
                         }
                     }
@@ -4337,13 +4403,15 @@ object AndroidSessionController {
         requestedDaysToRun: Int? = null,
         requestedDeviceName: String? = null,
         source: String = "ui",
+        confirmPastStart: ((String) -> Boolean)? = null,
         onComplete: ((Result<DeviceSubmitResult>) -> Unit)? = null,
     ) {
         val snapshot = synchronized(this) { latestSessionViewState?.state?.snapshot }
         val normalizedFinishTime =
             try {
                 ScheduleSubmitSupport.absoluteDurationEdit(
-                    currentSettings = snapshot?.settings ?: error("Load a SignalSlinger snapshot before submitting changes."),
+                    currentSettings = synchronized(this) { scheduleSettingsLocked(requireNotNull(snapshot).settings) },
+                    allowPastStart = PastStartSchedule.supported(snapshot),
                     requestedDuration = requestedDuration,
                     requestedDaysToRun = requestedDaysToRun,
                 ).finishTimeCompact ?: error("Finish Time must not be blank.")
@@ -4368,6 +4436,7 @@ object AndroidSessionController {
             requestedDurationOverride = requestedDuration,
             requestedDeviceName = requestedDeviceName,
             source = "set-lasts",
+            confirmPastStart = confirmPastStart,
             onComplete = onComplete,
         )
     }
@@ -4993,47 +5062,6 @@ object AndroidSessionController {
         return traceEntries
     }
 
-    private fun nextFirmwareCloneClockTimeCompact(): String {
-        val target = LocalDateTime.now().withNano(0).plusSeconds(1)
-        val delayNanos = Duration.between(LocalDateTime.now(), target).toNanos().coerceAtLeast(0L)
-        if (delayNanos > 0L) {
-            Thread.sleep(delayNanos / 1_000_000L, (delayNanos % 1_000_000L).toInt())
-        }
-        return cloneClockCompactForSystemTime(target)
-    }
-
-    private fun cloneClockCompactForSystemTime(systemTime: LocalDateTime): String {
-        val offset = synchronized(this) { deviceTimeOffset }
-        return JvmTimeSupport.formatCompactTimestamp(systemTime.plus(offset ?: Duration.ZERO))
-    }
-
-    private fun waitForFirmwareClonePreCloneStop(transport: DeviceTransport): List<String> {
-        val lines = mutableListOf<String>()
-        val deadline = System.currentTimeMillis() + firmwareClonePreCloneStopMaxWaitMs
-        var sawStopOutput = false
-        while (System.currentTimeMillis() < deadline) {
-            val responseLines = transport.readAvailableLines()
-            if (responseLines.isNotEmpty()) {
-                lines += responseLines
-                sawStopOutput = true
-                Thread.sleep(firmwareCloneCommandSettleMs)
-            } else if (sawStopOutput) {
-                return lines
-            } else {
-                Thread.sleep(firmwareCloneCommandSettleMs)
-            }
-        }
-        return lines
-    }
-
-    private fun waitForFirmwareCloneStartRetry() {
-        Thread.sleep(firmwareCloneCommandSettleMs)
-    }
-
-    private fun waitForFirmwareCloneCommandSettle() {
-        Thread.sleep(firmwareCloneCommandSettleMs)
-    }
-
     private fun clearFirmwareCloneBufferedFragments(transport: DeviceTransport) {
         if (transport is AndroidUsbTransport) {
             transport.clearBufferedInputFragments()
@@ -5525,6 +5553,18 @@ object AndroidSessionController {
         verifiedProbeSummary: String = "Latest load remains available above. $settingLabel submission completed.",
         additionalSuccessSummaryLines: List<String> = emptyList(),
     ): AndroidSubmissionResult {
+        if (operationResult.exceptionOrNull() is ScheduleDeclined) {
+            applySnapshotDrafts(latestSessionViewState?.state?.snapshot, refreshClockDisplayAnchor = false)
+            statusText = "Schedule change cancelled."
+            latestSubmitSummary = statusText
+            statusIsError = false
+            return AndroidSubmissionResult(
+                disposition = AndroidSubmissionDisposition.NO_CHANGE, viewState = null,
+                submitSummary = statusText, probeSummary = null, statusText = statusText,
+                statusIsError = false, commandSucceeded = false, callbackResult = operationResult,
+                canUpdateCloneTemplate = false, traceEntries = emptyList(),
+            )
+        }
         val handled = AndroidSubmissionResultHandler.handle(
             expectedDevice = expectedSnapshot?.info,
             operationResult = operationResult,
@@ -5664,35 +5704,6 @@ object AndroidSessionController {
         cloneTemplateSourceDeviceUniqueId = sourceSnapshot.info.deviceUniqueId
         cloneTemplateDaysRemaining = sourceSnapshot.status.daysRemaining
     }
-
-    private fun buildCloneEditableSettings(
-        targetBaseSettings: DeviceSettings,
-        templateSettings: DeviceSettings,
-        capabilities: DeviceCapabilities,
-    ): EditableDeviceSettings {
-        return EditableDeviceSettings.fromDeviceSettings(targetBaseSettings).copy(
-            stationId = cloneField("stationId", "Station ID", targetBaseSettings.stationId, templateSettings.stationId, capabilities.supportsStationIdEditing),
-            eventType = cloneField("eventType", "Event Type", targetBaseSettings.eventType, templateSettings.eventType, capabilities.supportsEventTypeEditing),
-            foxRole = cloneField("foxRole", "Fox Role (FOX)", targetBaseSettings.foxRole, templateSettings.foxRole, capabilities.supportsFoxRoleEditing),
-            idCodeSpeedWpm = cloneField("idCodeSpeedWpm", "ID Speed", targetBaseSettings.idCodeSpeedWpm, templateSettings.idCodeSpeedWpm, capabilities.supportsIdCodeSpeedEditing),
-            startTimeCompact = cloneField("startTimeCompact", "Start Time", targetBaseSettings.startTimeCompact, templateSettings.startTimeCompact, capabilities.supportsScheduling),
-            finishTimeCompact = cloneField("finishTimeCompact", "Finish Time", targetBaseSettings.finishTimeCompact, templateSettings.finishTimeCompact, capabilities.supportsScheduling),
-            daysToRun = cloneField("daysToRun", "Days To Run", targetBaseSettings.daysToRun, templateSettings.daysToRun, capabilities.supportsScheduling && capabilities.supportsDaysToRun),
-            patternCodeSpeedWpm = cloneField("patternCodeSpeedWpm", "Pattern Speed", targetBaseSettings.patternCodeSpeedWpm, templateSettings.patternCodeSpeedWpm, capabilities.supportsPatternEditing),
-            lowFrequencyHz = cloneField("lowFrequencyHz", "Frequency 1 (FRE 1)", targetBaseSettings.lowFrequencyHz, templateSettings.lowFrequencyHz, capabilities.supportsFrequencyProfiles),
-            mediumFrequencyHz = cloneField("mediumFrequencyHz", "Frequency 2 (FRE 2)", targetBaseSettings.mediumFrequencyHz, templateSettings.mediumFrequencyHz, capabilities.supportsFrequencyProfiles),
-            highFrequencyHz = cloneField("highFrequencyHz", "Frequency 3 (FRE 3)", targetBaseSettings.highFrequencyHz, templateSettings.highFrequencyHz, capabilities.supportsFrequencyProfiles),
-            beaconFrequencyHz = cloneField("beaconFrequencyHz", "Frequency B (FRE B)", targetBaseSettings.beaconFrequencyHz, templateSettings.beaconFrequencyHz, capabilities.supportsFrequencyProfiles),
-        )
-    }
-
-    private fun <T> cloneField(
-        key: String,
-        label: String,
-        currentValue: T,
-        templateValue: T,
-        supported: Boolean,
-    ): SettingsField<T> = SettingsField(key, label, currentValue, if (supported) templateValue else currentValue)
 
     private fun editableSettingsWithTimedEventDefaultFrequencies(
         editableSettings: EditableDeviceSettings,
@@ -6114,6 +6125,7 @@ object AndroidSessionController {
         confirmResidentFallback: ((version: String, board: String, downloadFailure: String) -> Boolean)? = null,
         confirmRecoveryFallback: ((failureDetails: String) -> Boolean)? = null,
         confirmHardwareMismatch: ((failureDetails: String) -> Boolean)? = null,
+        confirmPower: ((String) -> Boolean)? = null,
         onComplete: ((Result<Unit>) -> Unit)? = null,
     ) {
         val usbManager = context.applicationContext.getSystemService(UsbManager::class.java)
@@ -6368,6 +6380,7 @@ object AndroidSessionController {
                                     deviceName = start.deviceName,
                                     reload = reloaded,
                                     manualTimeUpdatingEnabled = manualTimeUpdatingEnabled,
+                                    confirmPower = confirmPower,
                                     updateLog = updateLog,
                                 )
                             }
@@ -6858,6 +6871,7 @@ object AndroidSessionController {
         deviceName: String,
         reload: FirmwareUpdateReload,
         manualTimeUpdatingEnabled: Boolean,
+        confirmPower: ((String) -> Boolean)?,
         updateLog: MutableList<AndroidLogEntry>,
     ): FirmwareUpdateReload {
         val snapshot = requireNotNull(reload.result.state.snapshot) {
@@ -6881,6 +6895,10 @@ object AndroidSessionController {
             FirmwareUpdateTimeSyncDecision.SYNC -> Unit
         }
 
+        if (!TargetPowerConfirmation.confirmClockWrite(snapshot, confirmPower)) {
+            updateLog += AndroidLogEntry("Skipped post-update clock sync at the power check.", AndroidLogCategory.APP)
+            return reload
+        }
         val syncResult = runWithResolvedTransport(
             context = context,
             requestedDeviceName = deviceName,
@@ -6888,12 +6906,11 @@ object AndroidSessionController {
             allowUsbAutoDetect = false,
             missingMessage = "SignalSlinger is no longer connected.",
             operationSnapshot = null,
-        ) { _, transport ->
-            performAlignedTimeSync(
-                transport = transport,
-                state = reload.result.state,
-                snapshot = snapshot,
-            )
+        ) { target, transport ->
+            // The updated snapshot has not yet been published to the ordinary session.
+            DeviceSessionController.withVerifiedDevice(transport, snapshot.info.deviceIdentityObservation(), target.label, false) {
+                performAlignedTimeSync(transport, reload.result.state, snapshot)
+            }
         }.getOrThrow()
         val finalAttempt = syncResult.finalAttempt
         require(syncResult.succeeded) {

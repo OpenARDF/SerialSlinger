@@ -15,6 +15,7 @@ Usage:
 Runs repeated desktop MAS Clone attempts against one USB serial SignalSlinger.
 Each iteration loads the target, runs the desktop smoke CLI clone command,
 saves output, and records failures or full-session retries.
+If a power check is required, confirm each attempt at the terminal. Cancelling stops the run.
 EOF
 }
 
@@ -86,7 +87,8 @@ for iteration in $(seq 1 "$COUNT"); do
 	STATUS="pass"
 	NOTES=()
 
-	if ! ./gradlew -q desktopSmokeRun --args="clone $PORT" >"$ITERATION_LOG" 2>&1; then
+	# Keep the power prompt visible while retaining the complete trace.
+	if ! ./gradlew -q desktopSmokeRun --args="clone $PORT" 2>&1 | tee "$ITERATION_LOG"; then
 		STATUS="fail"
 		NOTES+=("clone command failed")
 	fi
@@ -113,6 +115,11 @@ for iteration in $(seq 1 "$COUNT"); do
 			echo "${NOTES[*]:-ok}"
 		)" \
 		>>"$SUMMARY_FILE"
+
+	if rg -q "Clone cancelled before writing" "$ITERATION_LOG"; then
+		echo "Stopped at the target power check. Summary: $SUMMARY_FILE" >&2
+		exit 1
+	fi
 
 	if [ "$iteration" -lt "$COUNT" ]; then
 		sleep "$DELAY_SECONDS"

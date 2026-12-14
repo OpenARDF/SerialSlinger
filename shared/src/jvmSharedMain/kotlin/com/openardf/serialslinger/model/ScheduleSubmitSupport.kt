@@ -68,13 +68,39 @@ object ScheduleSubmitSupport {
         return listOf("CLK S =")
     }
 
+    private fun pastSchedule(
+        current: DeviceSettings,
+        start: String?,
+        finish: String?,
+        days: Int?,
+    ): ScheduleEditRequest {
+        val proposed = current.copy(
+            startTimeCompact = JvmTimeSupport.validateStartTimeForWrite(start),
+            finishTimeCompact = JvmTimeSupport.validateFinishTimeForWrite(finish),
+            daysToRun = DaysToRunSupport.validate(days ?: current.daysToRun),
+        )
+        PastStartSchedule.requireRemainingWindow(proposed)
+        return ScheduleEditRequest(
+            proposed.startTimeCompact, proposed.finishTimeCompact, proposed.daysToRun,
+            // Submitting an unchanged duration must not reset a running event's day counter.
+            forceWriteKeys = if (proposed == current) emptySet() else setOf(SettingKey.DAYS_TO_RUN),
+        )
+    }
+
     fun absoluteStartEdit(
         currentSettings: DeviceSettings,
         normalizedStartTime: String,
         requestedFinishTimeCompact: String? = null,
         defaultEventLengthMinutes: Int? = null,
         requestedDaysToRun: Int? = null,
+        allowPastStart: Boolean = false,
     ): ScheduleEditRequest {
+        if (allowPastStart && PastStartSchedule.isPast(normalizedStartTime, currentSettings.currentTimeCompact)) {
+            val finish = requestedFinishTimeCompact ?: defaultEventLengthMinutes?.let {
+                JvmTimeSupport.finishTimeCompactFromStart(normalizedStartTime, Duration.ofMinutes(it.toLong()))
+            }
+            return pastSchedule(currentSettings, normalizedStartTime, finish, requestedDaysToRun)
+        }
         val resolvedStartTime = JvmTimeSupport.resolveStartTimeForChange(
             startTimeCompact = normalizedStartTime,
             currentTimeCompact = currentSettings.currentTimeCompact,
@@ -107,7 +133,11 @@ object ScheduleSubmitSupport {
         currentSettings: DeviceSettings,
         normalizedFinishTime: String,
         requestedDaysToRun: Int? = null,
+        allowPastStart: Boolean = false,
     ): ScheduleEditRequest {
+        if (allowPastStart && PastStartSchedule.hasRemainingSchedule(currentSettings)) {
+            return pastSchedule(currentSettings, currentSettings.startTimeCompact, normalizedFinishTime, requestedDaysToRun)
+        }
         val resolvedSchedule = JvmTimeSupport.resolveScheduleForFinishTimeChange(
             startTimeCompact = currentSettings.startTimeCompact,
             finishTimeCompact = normalizedFinishTime,
@@ -126,18 +156,21 @@ object ScheduleSubmitSupport {
         normalizedFinishTime: String,
         requestedDurationOverride: Duration? = null,
         requestedDaysToRun: Int? = null,
+        allowPastStart: Boolean = false,
     ): ScheduleEditRequest {
         return if (requestedDurationOverride != null) {
             absoluteDurationEdit(
                 currentSettings = currentSettings,
                 requestedDuration = requestedDurationOverride,
                 requestedDaysToRun = requestedDaysToRun,
+                allowPastStart = allowPastStart,
             )
         } else {
             absoluteFinishEdit(
                 currentSettings = currentSettings,
                 normalizedFinishTime = normalizedFinishTime,
                 requestedDaysToRun = requestedDaysToRun,
+                allowPastStart = allowPastStart,
             )
         }
     }
@@ -146,12 +179,18 @@ object ScheduleSubmitSupport {
         currentSettings: DeviceSettings,
         requestedDuration: Duration,
         requestedDaysToRun: Int? = null,
+        allowPastStart: Boolean = false,
     ): ScheduleEditRequest {
         require(!requestedDuration.isNegative && !requestedDuration.isZero) {
             "Event duration must be positive."
         }
-        // Duration is relative to the start we will actually write. An expired start is
-        // advanced to the next valid boundary before the finish is derived from it.
+        // Keep the first day's anchor even between windows. Only a completely
+        // expired schedule uses the existing future-start default for a new duration.
+        if (allowPastStart && PastStartSchedule.hasRemainingSchedule(currentSettings)) {
+            val start = requireNotNull(currentSettings.startTimeCompact)
+            return pastSchedule(currentSettings, start,
+                JvmTimeSupport.finishTimeCompactFromStart(start, requestedDuration), requestedDaysToRun)
+        }
         val normalizedStartTime = JvmTimeSupport.normalizeStartTimeForFinishChange(
             startTimeCompact = currentSettings.startTimeCompact,
             currentTimeCompact = currentSettings.currentTimeCompact,
@@ -168,6 +207,7 @@ object ScheduleSubmitSupport {
         currentSettings: DeviceSettings,
         requestedDaysToRun: Int,
         requestedFinishTimeCompact: String? = null,
+        allowPastStart: Boolean = false,
     ): DaysToRunEditRequest {
         require(requestedDaysToRun >= 1) {
             "Days To Run must be at least 1."
@@ -180,6 +220,7 @@ object ScheduleSubmitSupport {
                 currentSettings = currentSettings,
                 normalizedFinishTime = finishTimeCompact,
                 requestedDaysToRun = requestedDaysToRun,
+                allowPastStart = allowPastStart,
             )
         }
         return DaysToRunEditRequest(

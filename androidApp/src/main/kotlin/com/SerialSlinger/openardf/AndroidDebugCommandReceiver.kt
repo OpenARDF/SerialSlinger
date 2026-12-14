@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.BroadcastReceiver
 import android.content.Intent
 import com.openardf.serialslinger.model.FrequencyBankId
+import com.openardf.serialslinger.session.DeviceSubmitResult
 
 class AndroidDebugCommandReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -431,12 +432,8 @@ class AndroidDebugCommandReceiver : BroadcastReceiver() {
                 }
 
                 val pendingResult = goAsync()
-                AndroidSessionController.runCurrentTimeSubmit(
-                    context = context,
-                    currentTimeInput = currentTime,
-                    requestedDeviceName = intent.getStringExtra(EXTRA_DEVICE_NAME),
-                    source = "adb",
-                ) { result ->
+                val device = intent.getStringExtra(EXTRA_DEVICE_NAME)
+                val complete: (Result<DeviceSubmitResult>) -> Unit = { result ->
                     pendingResult.resultCode = if (result.isSuccess) resultOk else resultCanceled
                     pendingResult.resultData =
                         if (result.isSuccess) {
@@ -445,6 +442,19 @@ class AndroidDebugCommandReceiver : BroadcastReceiver() {
                             result.exceptionOrNull()?.message ?: "Unknown submit failure"
                         }
                     pendingResult.finish()
+                }
+                // For restoration, sample system time after the power dialog. A
+                // timestamp passed in the broadcast would age while the operator reads it.
+                if (currentTime == "system") {
+                    AndroidSessionController.runCurrentTimeSystemSync(
+                        context, requestedDeviceName = device, source = "adb",
+                        confirmPower = clockPowerPrompt, onComplete = complete,
+                    )
+                } else {
+                    AndroidSessionController.runCurrentTimeSubmit(
+                        context, currentTimeInput = currentTime, requestedDeviceName = device, source = "adb",
+                        confirmPower = clockPowerPrompt, onComplete = complete,
+                    )
                 }
             }
             ACTION_SET_START_TIME -> {
@@ -589,6 +599,10 @@ class AndroidDebugCommandReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        // The debug regression changes and restores the clock. Only a resumed activity
+        // can present the same power check as a manual edit. No intent can grant consent.
+        internal var clockPowerPrompt: ((String) -> Boolean)? = null
+
         private const val resultOk = 1
         private const val resultCanceled = 0
 

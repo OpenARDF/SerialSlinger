@@ -11,6 +11,8 @@ import com.openardf.serialslinger.model.CloneClockReadback
 import com.openardf.serialslinger.model.CloneTemplateLoadMode
 import com.openardf.serialslinger.model.CloneWorkflowPresentation
 import com.openardf.serialslinger.model.CloneWorkflowPresentationSupport
+import com.openardf.serialslinger.model.CloneClock
+import com.openardf.serialslinger.model.TargetPowerConfirmation
 import com.openardf.serialslinger.model.DeviceSettings
 import com.openardf.serialslinger.model.DeviceSnapshot
 import com.openardf.serialslinger.model.EditableDeviceSettings
@@ -32,6 +34,7 @@ import com.openardf.serialslinger.model.MultiDayDurationGuardPlanner
 import com.openardf.serialslinger.model.RfFrequencyCalibrationSupport
 import com.openardf.serialslinger.model.ScheduleDurationGuardSupport
 import com.openardf.serialslinger.model.SchedulePresentation
+import com.openardf.serialslinger.model.PastStartSchedule
 import com.openardf.serialslinger.model.ScheduleSubmitSupport
 import com.openardf.serialslinger.model.SettingKey
 import com.openardf.serialslinger.model.SettingsField
@@ -1810,10 +1813,10 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     private fun messageNeedsWrappedDialog(message: String): Boolean =
         message.contains('\n') || message.lineSequence().any { it.length > 76 }
 
-    private fun wrappedDialogRows(message: String): Int =
+    private fun wrappedDialogRows(message: String, maximum: Int = 10): Int =
         message.lineSequence()
             .sumOf { line -> ((line.length + 53) / 54).coerceAtLeast(1) }
-            .coerceIn(3, 10)
+            .coerceIn(3, maximum)
 
     private fun wrappedDialogPreferredSize(rows: Int): Dimension =
         Dimension(520, (72 + rows.coerceIn(3, 10) * 18).coerceIn(126, 252))
@@ -4285,7 +4288,9 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             setStatus("The attached device changed. Review its settings, then select Clone again.")
             return
         }
-        if (cloneTemplateEventWouldAlreadyBeRunning(templateSettings)) {
+        val isArducon = snapshot.info.productName.equals("Arducon", ignoreCase = true)
+        val deviceClock = CloneClock(deviceTimeOffset ?: Duration.ZERO)
+        if (isArducon && deviceClock.eventInProgress(templateSettings)) {
             JOptionPane.showMessageDialog(
                 this,
                 "Clone cancelled because the source event would already be in progress.\n\n" +
@@ -4296,38 +4301,44 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             setStatus("Clone cancelled because the source event would already be in progress.")
             return
         }
-        if (!skipClockWarning) {
+        val clock = if (!skipClockWarning) {
             when (
                 maybeShowCloneClockReminder(
                     message = "Device time is not synchronized with system time.\n\n" +
-                        "Syncing before cloning is typical protocol and strongly recommended.",
+                        "Use system time to synchronize the target clock.",
                     title = "Clone Reminder",
                     continueActionLabel = "Continue Clone",
-                    syncActionLabel = "Sync then Clone",
+                    syncActionLabel = if (isArducon) "Sync then Clone" else "Clone and Sync Clock",
                 )
             ) {
-                ClockWarningChoice.CONTINUE -> Unit
+                ClockWarningChoice.CONTINUE -> deviceClock
                 ClockWarningChoice.SYNC_THEN_CONTINUE -> {
                     // The clock dialog can dispatch USB monitoring events before the choice returns.
                     if (loadedSnapshot?.info?.deviceIdentityObservation() != selectedSnapshot.info.deviceIdentityObservation()) {
                         setStatus("The attached device changed. Review its settings, then select Clone again.")
                         return
                     }
-                    syncDeviceTimeToSystem {
-                        if (it) {
-                            Timer(1) { cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true) }.apply {
-                                isRepeats = false
-                                start()
+                    if (isArducon) {
+                        syncDeviceTimeToSystem {
+                            if (it) {
+                                Timer(1) { cloneTimedEventSettings(selectedSnapshot, skipClockWarning = true) }.apply {
+                                    isRepeats = false
+                                    start()
+                                }
                             }
                         }
+                        return
                     }
-                    return
+                    // The firmware clone writes the clock after the target power check and GO 0.
+                    CloneClock()
                 }
                 ClockWarningChoice.CANCEL -> {
                     setStatus("Clone cancelled so device time can be synchronized first.")
                     return
                 }
             }
+        } else {
+            deviceClock
         }
         updateCloneTemplateLabel(
             cloneTemplateCloningInProgressMessage(),
@@ -4340,15 +4351,14 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             // SignalSlinger is verified again after the target settings read, at the write boundary.
             verifyConnectedIdentity = false,
         ) {
-            val selectedArducon = snapshot.info.productName.equals("Arducon", ignoreCase = true)
             val targetRefresh = DeviceSessionController.refreshFromDevice(
-                if (selectedArducon) state else DeviceSessionWorkflow.connected(),
+                if (isArducon) state else DeviceSessionWorkflow.connected(),
                 transport,
                 startEditing = true,
                 progress = { completed, total ->
                     setBusyProgressRange(0, 20, completed, total, commandProgressLabel(completed, total))
                 },
-                suspendArduconTransmissions = selectedArducon,
+                suspendArduconTransmissions = isArducon,
                 resumeArduconTransmissions = false,
                 setDefaultEventIfMissing = false,
             )
@@ -4362,7 +4372,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             val validated = editable.toValidatedDeviceSettings()
             val writePlan = WritePlanner.create(targetSnapshot.settings, validated)
 
-            if (selectedArducon && targetSnapshot.info.productName.equals("Arducon", ignoreCase = true)) {
+            if (isArducon && targetSnapshot.info.productName.equals("Arducon", ignoreCase = true)) {
                 setBusyProgress(20, 100, "Writing Arducon clone settings")
                 val submitResult = DeviceSessionController.submitEdits(
                     targetRefresh.state,
@@ -4478,17 +4488,34 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 return@runInBackground
             }
 
+            val targetPort = requireNotNull(currentConnectedPortPath)
+            val confirmed = DeviceSessionController.confirmCloneTarget(
+                transport, selectedSnapshot, targetSnapshot, targetPort, templateSettings,
+                eventInProgress = clock.eventInProgress(templateSettings),
+            ) { message ->
+                confirmTargetPower(message, "Continue Clone", "Cloning Timed Event Settings...")
+            }
+            if (!confirmed) {
+                SwingUtilities.invokeLater {
+                    automaticDeviceTimeSyncFailureSuppressed = true
+                    updateCloneTemplateLabel(cloneTemplateAttachedDeviceStateMessage(), Color(0x9A, 0x67, 0x11))
+                    setStatus("Clone cancelled before writing.")
+                }
+                return@runInBackground
+            }
+            check(currentTransport === transport && currentConnectedPortPath == targetPort) {
+                "The connection changed. Review the attached device settings and select Clone again."
+            }
             setBusyProgress(20, 100, "Starting firmware clone")
-            DeviceSessionController.verifyCloneTarget(transport, selectedSnapshot, targetSnapshot, requireNotNull(currentConnectedPortPath))
             val firmwareCloneResult = FirmwareCloneSession.cloneFromTemplate(
                 transport = transport,
                 templateSettings = validated,
-                currentTimeCompact = ::nextFirmwareCloneClockTimeCompact,
+                currentTimeCompact = clock::nextWriteTime,
                 includeDaysToRun = targetSnapshot.capabilities.supportsDaysToRun,
                 includeFrequencyProfiles = targetSnapshot.capabilities.supportsFrequencyProfiles,
-                afterPreCloneStop = { waitForFirmwareClonePreCloneStop(transport) },
-                afterStartAttempt = ::waitForFirmwareCloneStartRetry,
-                afterCommandAcknowledged = { waitForFirmwareCloneCommandSettle() },
+                afterPreCloneStop = { FirmwareCloneSession.waitForPreCloneStop(transport) },
+                afterStartAttempt = FirmwareCloneSession::settle,
+                afterCommandAcknowledged = { FirmwareCloneSession.settle() },
             )
             if (firmwareCloneResult.succeeded) {
                 setBusyProgress(70, 100, "Refreshing cloned settings")
@@ -4589,6 +4616,61 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
 
             error(firmwareCloneResult.failureMessage ?: "Firmware clone failed.")
         }
+    }
+
+    private fun confirmTargetPower(
+        message: String,
+        action: String,
+        resumeStatus: String? = null,
+        title: String = TargetPowerConfirmation.title,
+    ): Boolean {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            val confirmed = AtomicBoolean(false)
+            SwingUtilities.invokeAndWait { confirmed.set(confirmTargetPower(message, action, resumeStatus, title)) }
+            return confirmed.get()
+        }
+        // Swing can dispatch automatic sync timers during a modal prompt.
+        appMessageDialogDepth++
+        try {
+            if (resumeStatus != null) hideBusyDialog()
+            // Keep the full power instructions accessible even with larger system
+            // fonts or a multi-line schedule summary.
+            val rows = wrappedDialogRows(message, maximum = 18)
+            val warning = wrappedDialogTextArea(message, rows = rows + 2, columns = 54, monospaced = false)
+            warning.isOpaque = false
+            val choice = JOptionPane.showOptionDialog(
+                this,
+                JScrollPane(warning).apply {
+                    border = BorderFactory.createEmptyBorder()
+                    isOpaque = false
+                    viewport.isOpaque = false
+                },
+                title,
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE,
+                null,
+                arrayOf(action, "Cancel"),
+                "Cancel",
+            )
+            if (choice != JOptionPane.YES_OPTION) return false
+            if (resumeStatus != null) scheduleBusyDialog(resumeStatus)
+            return true
+        } finally {
+            appMessageDialogDepth--
+        }
+    }
+
+    private fun confirmClockPower(snapshot: DeviceSnapshot, transport: DesktopSerialTransport): Boolean {
+        if (!TargetPowerConfirmation.confirmClockWrite(snapshot) { confirmTargetPower(it, "Set Clock") }) {
+            automaticDeviceTimeSyncFailureSuppressed = true
+            setStatus("Clock update cancelled before writing.")
+            return false
+        }
+        if (transport !== currentTransport || loadedSnapshot?.info?.deviceIdentityObservation() != snapshot.info.deviceIdentityObservation()) {
+            setStatus("The attached device changed. Review its settings before setting the clock.")
+            return false
+        }
+        return true
     }
 
     private fun reloadCloneTemplateFromAttachedDevice(replacementConfirmed: Boolean = false) {
@@ -4743,15 +4825,40 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 it.fieldKey in setOf(SettingKey.EVENT_TYPE, SettingKey.START_TIME, SettingKey.FINISH_TIME, SettingKey.DAYS_TO_RUN)
             },
         ) {
-            val result = DeviceSessionController.submitEdits(
-                submitState,
-                editable,
-                transport,
-                forceWriteKeys = forceWriteKeys,
-                progress = { completed, total ->
-                    setBusyProgressRange(0, 75, completed, total, commandProgressLabel(completed, total))
-                },
-            )
+            val result = if (PastStartSchedule.requiresFirmwareWrite(snapshot, validatedSettings, displayedDeviceTimeCompact())) {
+                val port = requireNotNull(currentConnectedPortPath)
+                val submitted = PastStartSchedule.submit(
+                    transport, snapshot, port, validatedSettings,
+                    confirm = { message ->
+                        val approved = confirmTargetPower(message, "Apply Schedule", "Applying $description...", PastStartSchedule.title)
+                        check(currentTransport === transport && currentConnectedPortPath == port) {
+                            "The connection changed. Review the schedule before trying again."
+                        }
+                        approved
+                    },
+                )
+                if (submitted == null) {
+                    SwingUtilities.invokeLater {
+                        automaticDeviceTimeSyncFailureSuppressed = true
+                        clearRelativeScheduleDisplayOverrides()
+                        applySnapshotToForm(snapshot, recalculateClockOffset = false)
+                        showConnectionIndicator(ConnectionIndicatorState.CONNECTED, "Schedule unchanged.")
+                        setStatus("Schedule change cancelled.")
+                    }
+                    return@runInBackground
+                }
+                submitted
+            } else {
+                DeviceSessionController.submitEdits(
+                    submitState,
+                    editable,
+                    transport,
+                    forceWriteKeys = forceWriteKeys,
+                    progress = { completed, total ->
+                        setBusyProgressRange(0, 75, completed, total, commandProgressLabel(completed, total))
+                    },
+                )
+            }
             val verificationFailures = result.verifications.filter { !it.verified }
             val changeSucceeded = verificationFailures.isEmpty()
             val scheduleEdit = writePlan.changes.any {
@@ -5253,7 +5360,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             currentFinishTimeCompact = currentDurationFinishTime,
             proposedStartTimeCompact = normalizedStartTime,
             onCancel = {
-                restoreAbsoluteStartTimeEditor(normalizedStartTime)
+                restoreAbsoluteStartTimeEditor(connectedTimedSettings.startTimeCompact)
             },
         ) { choice ->
             if (choice.disablesEvent) {
@@ -5265,11 +5372,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 currentDaysToRun = connectedTimedSettings.daysToRun,
                 proposedDuration = chosenDuration,
                 onCancel = {
-                    restoreAbsoluteStartTimeEditor(normalizedStartTime)
+                    restoreAbsoluteStartTimeEditor(connectedTimedSettings.startTimeCompact)
                 },
             ) { requestedDaysToRun, effectiveDuration ->
                 val editRequest = ScheduleSubmitSupport.absoluteStartEdit(
-                    currentSettings = connectedTimedSettings,
+                    currentSettings = connectedTimedSettings.copy(currentTimeCompact = displayedDeviceTimeCompact()),
+                    allowPastStart = PastStartSchedule.supported(snapshot),
                     normalizedStartTime = normalizedStartTime,
                     requestedFinishTimeCompact = DesktopInputSupport.finishTimeCompactFromStart(
                         startTimeCompact = normalizedStartTime,
@@ -5321,7 +5429,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             },
         ) { requestedDaysToRun, effectiveDuration ->
             val editRequest = ScheduleSubmitSupport.absoluteFinishEditWithDurationOverride(
-                currentSettings = connectedTimedSettings,
+                currentSettings = connectedTimedSettings.copy(currentTimeCompact = displayedDeviceTimeCompact()),
+                allowPastStart = PastStartSchedule.supported(snapshot),
                 normalizedFinishTime = normalizedFinishTime,
                 requestedDurationOverride = effectiveDuration?.takeIf { it != proposedDuration },
                 requestedDaysToRun = requestedDaysToRun,
@@ -5439,6 +5548,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             val editRequest = try {
                 ScheduleSubmitSupport.absoluteDurationEdit(
                     currentSettings = snapshot.settings.copy(currentTimeCompact = displayedDeviceTimeCompact()),
+                    allowPastStart = PastStartSchedule.supported(snapshot),
                     requestedDuration = resolvedDuration ?: requestedDuration,
                     requestedDaysToRun = requestedDaysToRun,
                 )
@@ -5484,7 +5594,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         }
 
         val normalizedSelection = try {
-            DesktopInputSupport.normalizeStartTimeForChange(
+            JvmTimeSupport.normalizeStartTimeForChange(
+                allowPastStart = PastStartSchedule.supported(loadedSnapshot),
                 startTimeCompact = validatedSelected,
                 currentTimeCompact = validatedDeviceTime,
                 stepMinutes = 5,
@@ -5518,7 +5629,6 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             return null
         }
 
-        val normalizedStart = normalizedStartTimeSelectionForCommit(originalStartTimeCompact) ?: return null
         val selectedCompact = selectedCompact
             ?: takePendingDateTimeCompact(finishTimeSpinner)
             ?: selectedDateTimeCompact(finishTimeSpinner, originalFinishTimeCompact)
@@ -5529,6 +5639,9 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             return null
         } ?: return null
 
+        // A later day can still be scheduled when both first-day timestamps are past.
+        if (canEditRunningSchedule()) return validatedSelected
+        val normalizedStart = normalizedStartTimeSelectionForCommit(originalStartTimeCompact) ?: return null
         val minimumFinish = DesktopInputSupport.minimumFinishTimeBoundary(
             currentTimeCompact = validatedDeviceTime,
             startTimeCompact = normalizedStart,
@@ -5572,14 +5685,21 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 MultiDayDurationGuardChoice.SHORTEN_DURATION -> {
                     clearRelativeScheduleDisplayOverrides()
                     val startTimeCompact = connectedTimedSettings.startTimeCompact ?: return@chooseMultiDayDurationGuardHandling
-                    val editRequest = ScheduleSubmitSupport.daysToRunEdit(
-                        currentSettings = connectedTimedSettings,
-                        requestedDaysToRun = resolution.resultingDaysToRun,
-                        requestedFinishTimeCompact = DesktopInputSupport.finishTimeCompactFromStart(
-                            startTimeCompact = startTimeCompact,
-                            duration = resolution.resultingDuration ?: return@chooseMultiDayDurationGuardHandling,
-                        ),
-                    )
+                    val editRequest = try {
+                        ScheduleSubmitSupport.daysToRunEdit(
+                            currentSettings = connectedTimedSettings.copy(currentTimeCompact = displayedDeviceTimeCompact()),
+                            allowPastStart = PastStartSchedule.supported(snapshot),
+                            requestedDaysToRun = resolution.resultingDaysToRun,
+                            requestedFinishTimeCompact = DesktopInputSupport.finishTimeCompactFromStart(
+                                startTimeCompact = startTimeCompact,
+                                duration = resolution.resultingDuration ?: return@chooseMultiDayDurationGuardHandling,
+                            ),
+                        )
+                    } catch (error: IllegalArgumentException) {
+                        restoreDaysToRunEditor(connectedTimedSettings.daysToRun)
+                        JOptionPane.showMessageDialog(this, error.message, "Schedule", JOptionPane.WARNING_MESSAGE)
+                        return@chooseMultiDayDurationGuardHandling
+                    }
                     applyImmediateEdit("Days To Run", updatesTimedEventTemplate = true, sourceSnapshot = snapshot) { base ->
                         EditableDeviceSettings.fromDeviceSettings(base).copy(
                             daysToRun = SettingsField("daysToRun", "Days To Run", base.daysToRun, editRequest.daysToRun),
@@ -5954,6 +6074,18 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             } else {
                 selection
             }
+            // The relative CLK F command would reset the day index while running.
+            if (canEditRunningSchedule()) {
+                val finish = DesktopInputSupport.relativeTargetTimeCompact(snapshot.settings.startTimeCompact, effectiveSelection)
+                val request = ScheduleSubmitSupport.absoluteFinishEdit(
+                    snapshot.settings.copy(currentTimeCompact = displayedDeviceTimeCompact()),
+                    requireNotNull(finish), requestedDaysToRun, allowPastStart = true,
+                )
+                applyImmediateEdit(description, true, request.forceWriteKeys, sourceSnapshot = snapshot) { base ->
+                    request.applyTo(EditableDeviceSettings.fromDeviceSettings(base))
+                }
+                return@chooseScheduleChangeDurationResolution
+            }
             val commands = ScheduleSubmitSupport.relativeFinishCommands(
                 offsetCommand = DesktopInputSupport.formatRelativeTimeCommand(effectiveSelection),
                 preservedDaysToRun = requestedDaysToRun,
@@ -6224,7 +6356,13 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                     onCancel()
                     return@resolveMultiDayDurationGuardForScheduleChange
                 }
-                onResolved(requestedDaysToRun, resolvedDuration ?: proposedDuration)
+                try {
+                    onResolved(requestedDaysToRun, resolvedDuration ?: proposedDuration)
+                } catch (error: IllegalArgumentException) {
+                    clearRelativeScheduleDisplayOverrides()
+                    applySnapshotToForm(loadedSnapshot, recalculateClockOffset = false)
+                    JOptionPane.showMessageDialog(this, error.message, "Schedule", JOptionPane.WARNING_MESSAGE)
+                }
             }
         }
     }
@@ -9916,6 +10054,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
                 postUpdateTimeSyncFailure != null ->
                     "SignalSlinger update completed, but SerialSlinger could not synchronize the device time.\n\n" +
                         postUpdateTimeSyncFailure
+                refreshedConnection?.clockSyncDeclined == true ->
+                    "SignalSlinger update completed. Clock synchronization was cancelled."
                 refreshedConnection != null ->
                     "SignalSlinger update completed.\n\nThe displayed device information has been refreshed."
                 else ->
@@ -9955,11 +10095,19 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             FirmwareUpdateTimeSyncDecision.SYNC -> Unit
         }
 
-        val syncResult = performAlignedTimeSync(
-            transport = connection.transport,
-            state = connection.result.state,
-            snapshot = snapshot,
-        )
+        val confirmed = TargetPowerConfirmation.confirmClockWrite(snapshot) {
+            confirmTargetPower(it, "Set Clock", "Synchronizing device time...")
+        }
+        if (!confirmed) {
+            logEntries += DesktopLogEntry("Skipped post-update clock sync at the power check.")
+            return@runCatching connection.copy(clockSyncDeclined = true)
+        }
+        // The updated unit is not yet the frame's active connection.
+        val syncResult = DeviceSessionController.withVerifiedDevice(
+            connection.transport, snapshot.info.deviceIdentityObservation(), connection.portPath, eventChange = false,
+        ) {
+            performAlignedTimeSync(connection.transport, connection.result.state, snapshot)
+        }
         val finalAttempt = syncResult.finalAttempt
         require(syncResult.succeeded) {
             finalAttempt.phaseErrorMillis?.let { phase ->
@@ -10980,7 +11128,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         val finishTimeEditable =
             schedulingFieldsEditable &&
             loadedSnapshot?.settings?.let { settings ->
-                DesktopInputSupport.isFinishTimeEditable(
+                canEditRunningSchedule() || DesktopInputSupport.isFinishTimeEditable(
                     startTimeCompact = settings.startTimeCompact,
                     currentTimeCompact = settings.currentTimeCompact,
                 )
@@ -12905,56 +13053,6 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         )
     }
 
-    private fun nextFirmwareCloneClockTimeCompact(): String {
-        val target = LocalDateTime.now().withNano(0).plusSeconds(1)
-        val delayNanos = Duration.between(LocalDateTime.now(), target).toNanos().coerceAtLeast(0L)
-        if (delayNanos > 0L) {
-            Thread.sleep(delayNanos / 1_000_000L, (delayNanos % 1_000_000L).toInt())
-        }
-        return cloneClockCompactForSystemTime(target)
-    }
-
-    private fun cloneTemplateEventWouldAlreadyBeRunning(settings: DeviceSettings): Boolean {
-        val cloneClock = cloneClockCompactForSystemTime(LocalDateTime.now().withNano(0).plusSeconds(1))
-        return DesktopInputSupport.isCloneScheduleAlreadyRunning(
-            startTimeCompact = settings.startTimeCompact,
-            finishTimeCompact = settings.finishTimeCompact,
-            cloneClockCompact = cloneClock,
-            daysToRun = settings.daysToRun,
-        )
-    }
-
-    private fun cloneClockCompactForSystemTime(systemTime: LocalDateTime): String {
-        return DesktopInputSupport.currentSystemTimeCompact(systemTime.plus(deviceTimeOffset ?: Duration.ZERO))
-    }
-
-    private fun waitForFirmwareClonePreCloneStop(transport: DesktopSerialTransport): List<String> {
-        val lines = mutableListOf<String>()
-        val deadline = System.currentTimeMillis() + FIRMWARE_CLONE_PRE_CLONE_STOP_MAX_WAIT_MS
-        var sawStopOutput = false
-        while (System.currentTimeMillis() < deadline) {
-            val responseLines = transport.readAvailableLines()
-            if (responseLines.isNotEmpty()) {
-                lines += responseLines
-                sawStopOutput = true
-                Thread.sleep(FIRMWARE_CLONE_COMMAND_SETTLE_MS)
-            } else if (sawStopOutput) {
-                return lines
-            } else {
-                Thread.sleep(FIRMWARE_CLONE_COMMAND_SETTLE_MS)
-            }
-        }
-        return lines
-    }
-
-    private fun waitForFirmwareCloneStartRetry() {
-        Thread.sleep(FIRMWARE_CLONE_COMMAND_SETTLE_MS)
-    }
-
-    private fun waitForFirmwareCloneCommandSettle() {
-        Thread.sleep(FIRMWARE_CLONE_COMMAND_SETTLE_MS)
-    }
-
     private fun applyLoadedConnection(connection: LoadedConnection) {
         if (connection.previousTransport != null && connection.previousTransport !== connection.transport) {
             connection.previousState?.let { previousState ->
@@ -12966,7 +13064,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         currentState = connection.result.state
         currentConnectedPortPath = connection.portPath
         loadedSnapshot = connection.result.state.snapshot
-        automaticDeviceTimeSyncFailureSuppressed = false
+        automaticDeviceTimeSyncFailureSuppressed = connection.clockSyncDeclined
         lastConnectedDeviceIdentityProbeAtMs = 0L
         updateProductSectionTitles(loadedSnapshot)
         temperatureResetCommandsSupported = connection.temperatureResetCommandsSupported
@@ -13488,8 +13586,14 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             return
         }
 
+        if (!confirmClockPower(snapshot, transport)) {
+            onComplete(false)
+            return
+        }
         runInBackground(
             status = "Syncing device time to system time...",
+            operationSnapshot = snapshot,
+            operationTransport = transport,
             onFailure = {
                 if (automaticRequest) {
                     automaticDeviceTimeSyncFailureSuppressed = true
@@ -13574,6 +13678,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             )
             return
         }
+        if (!confirmClockPower(snapshot, transport)) return
         val selectedAt = java.time.LocalDateTime.now()
         val selectedCompact = DesktopInputSupport.formatCompactTimestamp(selectedBaseTime)
         val optimisticSnapshot = snapshot.copy(
@@ -13588,6 +13693,8 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         runInBackground(
             "Setting device time to ${DesktopInputSupport.formatSystemTimestamp(selectedBaseTime)}...",
             showErrorDialog = false,
+            operationSnapshot = snapshot,
+            operationTransport = transport,
         ) {
             try {
                 val setResult = performAlignedManualTimeSet(
@@ -14037,6 +14144,12 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         updateAdvancedMenuItems()
     }
 
+    private fun canEditRunningSchedule(): Boolean {
+        val snapshot = loadedSnapshot ?: return false
+        return PastStartSchedule.supported(snapshot) &&
+            PastStartSchedule.hasRemainingSchedule(snapshot.settings.copy(currentTimeCompact = displayedDeviceTimeCompact()))
+    }
+
     private fun canEditDuration(): Boolean {
         return !backgroundWorkInProgress &&
             currentTransport != null &&
@@ -14346,16 +14459,22 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
             "Measured phase error: ${DesktopInputSupport.formatSignedDurationMillis(it)}"
         } ?: "Measured phase error: unavailable"
         val options = arrayOf("Cancel", syncActionLabel, continueActionLabel)
-        val selection = JOptionPane.showOptionDialog(
-            this,
-            "$message\n\n$phaseSummary",
-            title,
-            JOptionPane.DEFAULT_OPTION,
-            JOptionPane.WARNING_MESSAGE,
-            null,
-            options,
-            options[1],
-        )
+        // Keep automatic sync from starting while the clone clock choice is open.
+        appMessageDialogDepth++
+        val selection = try {
+            JOptionPane.showOptionDialog(
+                this,
+                "$message\n\n$phaseSummary",
+                title,
+                JOptionPane.DEFAULT_OPTION,
+                JOptionPane.WARNING_MESSAGE,
+                null,
+                options,
+                options[1],
+            )
+        } finally {
+            appMessageDialogDepth--
+        }
         return when (selection) {
             1 -> ClockWarningChoice.SYNC_THEN_CONTINUE
             2 -> ClockWarningChoice.CONTINUE
@@ -14485,6 +14604,9 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
     ): LocalDateTime? {
         clearPendingDateTimeCompact(startTimeSpinner)
         val deviceTime = validatedDeviceTimeForScheduling("Start Time") ?: return null
+        if (PastStartSchedule.supported(loadedSnapshot)) {
+            return stepDateTimeBySelectedField(current, selectedField, forward, minuteStep = 5)
+        }
         val minimumStart = DesktopInputSupport.minimumStartTimeBoundary(
             DesktopInputSupport.formatCompactTimestamp(deviceTime),
             stepMinutes = 5,
@@ -14513,13 +14635,21 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         clearPendingDateTimeCompact(finishTimeSpinner)
         val deviceTime = validatedDeviceTimeForScheduling("Finish Time") ?: return null
         val selectedStartTime = selectedStartTimeForFinishConstraint()
-        val minimumFinish = listOfNotNull(deviceTime, selectedStartTime).maxOrNull() ?: deviceTime
+        val minimumFinish = if (canEditRunningSchedule() && selectedStartTime != null) {
+            selectedStartTime.plusMinutes(1)
+        } else {
+            listOfNotNull(deviceTime, selectedStartTime).maxOrNull() ?: deviceTime
+        }
 
         if (!forward && !current.isAfter(minimumFinish)) {
             snapDateTimeSpinnerToMinimum(
                 spinner = finishTimeSpinner,
                 minimum = minimumFinish,
-                message = finishTimeLowerBoundMessage(deviceTime, selectedStartTime),
+                message = if (canEditRunningSchedule()) {
+                    "Choose a finish later than the start."
+                } else {
+                    finishTimeLowerBoundMessage(deviceTime, selectedStartTime)
+                },
             )
             return minimumFinish
         }
@@ -15285,6 +15415,7 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         val loadLogLeadEntries: List<DesktopLogEntry>,
         val clockAnchor: ClockDisplayAnchor?,
         val temperatureResetCommandsSupported: Boolean?,
+        val clockSyncDeclined: Boolean = false,
     )
 
     private data class TemperatureResetCapabilityLoadResult(
@@ -15394,8 +15525,6 @@ private class SerialSlingerDesktopFrame : JFrame("SerialSlinger ${SerialSlingerA
         const val SCHEDULE_MODE_TOGGLE_SUPPRESSION_MS = 750L
         const val CONNECTED_DEVICE_IDENTITY_PROBE_INTERVAL_MS = 6_000L
         const val PERIODIC_DEVICE_TIME_CHECK_INTERVAL_MS = 1_800_000L
-        const val FIRMWARE_CLONE_COMMAND_SETTLE_MS = 100L
-        const val FIRMWARE_CLONE_PRE_CLONE_STOP_MAX_WAIT_MS = 1_500L
         const val STARTUP_REPORT_DRAIN_MAX_WAIT_MS = 2_000L
         const val STARTUP_REPORT_DRAIN_READ_WINDOW_MS = 220L
         const val STARTUP_REPORT_DRAIN_QUIET_PAUSE_MS = 80L

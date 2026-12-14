@@ -1,6 +1,6 @@
 package com.openardf.serialslinger.cli
 
-import com.openardf.serialslinger.app.DesktopInputSupport
+import com.openardf.serialslinger.model.CloneClock
 import com.openardf.serialslinger.model.DeviceSettings
 import com.openardf.serialslinger.model.EditableDeviceSettings
 import com.openardf.serialslinger.model.EventType
@@ -18,8 +18,6 @@ import com.openardf.serialslinger.transport.DesktopSerialTransport
 import com.openardf.serialslinger.transport.arduconStopBitsForBaudRate
 import java.nio.file.Files
 import java.nio.file.Path
-import java.time.Duration
-import java.time.LocalDateTime
 
 sealed interface DesktopSmokeCommand {
     data object ListPorts : DesktopSmokeCommand
@@ -193,21 +191,36 @@ private fun runLoad(port: String) {
     }
 }
 
+internal fun confirmSmokeClonePower(message: String, readAnswer: () -> String?): Boolean {
+    println(message)
+    println("Type YES to confirm target power and continue cloning. Any other response cancels.")
+    return readAnswer()?.trim() == "YES"
+}
+
 private fun runClone(port: String) {
     val transport = DesktopSerialTransport(port)
-    val loadResult = DeviceSessionController.connectAndLoad(transport)
+    val loadResult = DeviceSessionController.connectAndLoad(transport, setDefaultEventIfMissing = false)
     try {
         val snapshot = requireNotNull(loadResult.state.snapshot) {
             "No device snapshot was loaded."
         }
+        // This diagnostic clones a unit's own settings. Use the same power and identity
+        // checks as the GUI, including when the command runs inside a soak test.
         val templateSettings = snapshot.settings
+        val clock = CloneClock()
+        val confirmed = DeviceSessionController.confirmCloneTarget(
+            transport, snapshot, snapshot, port, templateSettings, clock.eventInProgress(templateSettings),
+        ) { message -> confirmSmokeClonePower(message, ::readlnOrNull) }
+        check(confirmed) { "Clone cancelled before writing." }
         val result = FirmwareCloneSession.cloneFromTemplate(
             transport = transport,
             templateSettings = templateSettings,
-            currentTimeCompact = ::nextFirmwareCloneClockTimeCompact,
-            afterPreCloneStop = { waitForFirmwareClonePreCloneStop(transport) },
-            afterStartAttempt = ::waitForFirmwareCloneStartRetry,
-            afterCommandAcknowledged = { waitForFirmwareCloneCommandSettle() },
+            currentTimeCompact = clock::nextWriteTime,
+            includeDaysToRun = snapshot.capabilities.supportsDaysToRun,
+            includeFrequencyProfiles = snapshot.capabilities.supportsFrequencyProfiles,
+            afterPreCloneStop = { FirmwareCloneSession.waitForPreCloneStop(transport) },
+            afterStartAttempt = FirmwareCloneSession::settle,
+            afterCommandAcknowledged = { FirmwareCloneSession.settle() },
         )
         val refreshResult = DeviceSessionController.refreshFromDevice(loadResult.state, transport, startEditing = true)
         println("Clone result:")
@@ -439,42 +452,6 @@ private fun printLines(
     }
 }
 
-private fun nextFirmwareCloneClockTimeCompact(): String {
-    val target = LocalDateTime.now().withNano(0).plusSeconds(1)
-    val delayNanos = Duration.between(LocalDateTime.now(), target).toNanos().coerceAtLeast(0L)
-    if (delayNanos > 0L) {
-        Thread.sleep(delayNanos / 1_000_000L, (delayNanos % 1_000_000L).toInt())
-    }
-    return DesktopInputSupport.currentSystemTimeCompact(target)
-}
-
-private fun waitForFirmwareClonePreCloneStop(transport: DesktopSerialTransport): List<String> {
-    val lines = mutableListOf<String>()
-    val deadline = System.currentTimeMillis() + FirmwareClonePreCloneStopMaxWaitMs
-    var sawStopOutput = false
-    while (System.currentTimeMillis() < deadline) {
-        val responseLines = transport.readAvailableLines()
-        if (responseLines.isNotEmpty()) {
-            lines += responseLines
-            sawStopOutput = true
-            Thread.sleep(FirmwareCloneCommandSettleMs)
-        } else if (sawStopOutput) {
-            return lines
-        } else {
-            Thread.sleep(FirmwareCloneCommandSettleMs)
-        }
-    }
-    return lines
-}
-
-private fun waitForFirmwareCloneStartRetry() {
-    Thread.sleep(FirmwareCloneCommandSettleMs)
-}
-
-private fun waitForFirmwareCloneCommandSettle() {
-    Thread.sleep(FirmwareCloneCommandSettleMs)
-}
-
 internal fun applyAssignments(
     editable: EditableDeviceSettings,
     assignments: Map<String, String>,
@@ -700,6 +677,3 @@ private fun printUsage() {
     println("Example:")
     println("  submit /dev/tty.usbserial stationId=W1FOX daysToRun=3 beaconFrequencyHz=3580000")
 }
-
-private const val FirmwareCloneCommandSettleMs = 100L
-private const val FirmwareClonePreCloneStopMaxWaitMs = 1_500L
